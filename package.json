@@ -11,15 +11,15 @@
     "tree",
     "undo"
   ],
+  "homepage": "https://github.com/itisvincent/pi-rewind-unwind#readme",
+  "bugs": {
+    "url": "https://github.com/itisvincent/pi-rewind-unwind/issues"
+  },
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/itisvincent/pi-rewind-unwind.git"
   },
-  "bugs": {
-    "url": "https://github.com/itisvincent/pi-rewind-unwind/issues"
-  },
-  "homepage": "https://github.com/itisvincent/pi-rewind-unwind#readme",
   "files": [
     "index.ts",
     "reverse-last-state.ts",
