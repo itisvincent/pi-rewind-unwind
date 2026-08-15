@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "baseUrl": ".",
+    "types": ["node"],
+    "paths": {
+      "@firstpick/pi-utils": ["./test-shims/firstpick-pi-utils.ts"],
+      "@earendil-works/pi-coding-agent": ["./test-shims/pi-coding-agent.ts"],
+      "@earendil-works/pi-tui": ["./test-shims/pi-tui.ts"],
+      "typebox": ["./test-shims/typebox.ts"]
+    }
+  },
+  "include": ["*.ts", "test-shims/*.ts", "test-shims/*.d.ts"]
+}

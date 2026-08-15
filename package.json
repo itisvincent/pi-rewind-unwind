@@ -1,0 +1,46 @@
+{
+  "name": "pi-rewind-unwind",
+  "version": "0.1.2",
+  "description": "Undo Pi write/edit file changes via /undo, and restore those files when you jump with /tree.",
+  "keywords": [
+    "extension",
+    "pi",
+    "pi-coding-agent",
+    "pi-package",
+    "rewind",
+    "tree",
+    "undo"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/itisvincent/pi-rewind-unwind.git"
+  },
+  "bugs": {
+    "url": "https://github.com/itisvincent/pi-rewind-unwind/issues"
+  },
+  "homepage": "https://github.com/itisvincent/pi-rewind-unwind#readme",
+  "files": [
+    "index.ts",
+    "reverse-last-state.ts",
+    "reverse-last-capture.ts",
+    "reverse-last-picker.ts",
+    "reverse-last-commands.ts",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "vitest run --config vitest.config.ts"
+  },
+  "dependencies": {
+    "@firstpick/pi-utils": "^0.2.4"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  }
+}
