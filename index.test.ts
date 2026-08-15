@@ -382,6 +382,41 @@ describe('saveState', () => {
     expect(fs.existsSync(path.join(dir, 'session-1.json.tmp'))).toBe(false)
     expect(loadState('session-1').stack.map((item) => item.id)).toEqual(['first'])
   })
+
+  it('writes to rewind-unwind and still reads legacy reverse-last files', () => {
+    const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-rewind-unwind-agent-'))
+    dirs.push(agentDir)
+    process.env.PI_AGENT_DIR = agentDir
+    delete process.env.PI_REVERSE_LAST_STATE_DIR
+    delete process.env.PI_REWIND_UNWIND_STATE_DIR
+    const first = fileOperation(
+      'first',
+      '/repo/app.ts',
+      { exists: true, content: 'old' },
+      { exists: true, content: 'new' }
+    )
+    const legacyDir = path.join(agentDir, 'state', 'reverse-last')
+    fs.mkdirSync(legacyDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(legacyDir, 'legacy-session.json'),
+      JSON.stringify({
+        stack: [first],
+        history: [{ type: 'capture', entryId: 'assistant-1', operation: first }]
+      }),
+      'utf8'
+    )
+
+    expect(loadState('legacy-session').stack.map((item) => item.id)).toEqual(['first'])
+
+    saveState('new-session', {
+      stack: [first],
+      history: [{ type: 'capture', entryId: 'assistant-1', operation: first }]
+    })
+    expect(fs.existsSync(path.join(agentDir, 'state', 'rewind-unwind', 'new-session.json'))).toBe(
+      true
+    )
+    delete process.env.PI_AGENT_DIR
+  })
 })
 
 describe('installed /undo command', () => {

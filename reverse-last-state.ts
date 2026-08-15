@@ -1,329 +1,362 @@
 /// <reference path="./ambient-modules.d.ts" />
-import * as fs from "node:fs";
-import * as path from "node:path";
-import { getAgentDir, resolvePathFromAgentDir } from "@firstpick/pi-utils";
+import * as fs from 'node:fs'
+import * as path from 'node:path'
+import { getAgentDir, resolvePathFromAgentDir } from '@firstpick/pi-utils'
 
 export type FileSnapshot = {
-  absPath: string;
-  previousExists: boolean;
-  previousContent?: string;
-  afterExists?: boolean;
-  afterContent?: string;
-};
+  absPath: string
+  previousExists: boolean
+  previousContent?: string
+  afterExists?: boolean
+  afterContent?: string
+}
 
 export type FileCheckoutAction =
-  | { kind: "write"; absPath: string; content: string }
-  | { kind: "delete"; absPath: string };
+  | { kind: 'write'; absPath: string; content: string }
+  | { kind: 'delete'; absPath: string }
 
-type PlannedFileState =
-  | { exists: true; content: string }
-  | { exists: false }
-  | { unknown: true };
+type PlannedFileState = { exists: true; content: string } | { exists: false } | { unknown: true }
 
 export type UndoOperation = {
-  id: string;
-  toolName: "write" | "edit";
-  timestamp: number;
-  files: FileSnapshot[];
-  sessionEntryId?: string;
-};
+  id: string
+  toolName: 'write' | 'edit'
+  timestamp: number
+  files: FileSnapshot[]
+  sessionEntryId?: string
+}
 
 export type UndoHistoryRecord =
   | {
-      type: "capture";
-      entryId?: string;
-      operation: UndoOperation;
+      type: 'capture'
+      entryId?: string
+      operation: UndoOperation
     }
   | {
-      type: "undo";
-      entryId?: string;
-      operationIds: string[];
-    };
+      type: 'undo'
+      entryId?: string
+      operationIds: string[]
+    }
 
 export type SessionUndoState = {
-  stack: UndoOperation[];
-  history: UndoHistoryRecord[];
-};
+  stack: UndoOperation[]
+  history: UndoHistoryRecord[]
+}
 
 export type SessionEntryLike = {
-  id?: string;
-  type?: string;
-  timestamp?: string | number;
-  message?: { role?: string; timestamp?: number };
-};
+  id?: string
+  type?: string
+  timestamp?: string | number
+  message?: { role?: string; timestamp?: number }
+}
 
-export const MAX_STACK = 100;
-const MAX_HISTORY = MAX_STACK * 4;
-const EXTENSION_ID = "reverse-last";
+export const MAX_STACK = 100
+const MAX_HISTORY = MAX_STACK * 4
+const STATE_DIR_NAME = 'rewind-unwind'
+const LEGACY_STATE_DIR_NAME = 'reverse-last'
+
+function defaultStateDir(): string {
+  return path.join(getAgentDir(), 'state', STATE_DIR_NAME)
+}
+
+function legacyStateDir(): string {
+  return path.join(getAgentDir(), 'state', LEGACY_STATE_DIR_NAME)
+}
 
 function getStateDir(): string {
-  const configured = process.env.PI_REVERSE_LAST_STATE_DIR?.trim();
+  const configured = (
+    process.env.PI_REWIND_UNWIND_STATE_DIR ?? process.env.PI_REVERSE_LAST_STATE_DIR
+  )?.trim()
   if (configured) {
-    return path.isAbsolute(configured) ? path.normalize(configured) : resolvePathFromAgentDir(configured);
+    return path.isAbsolute(configured)
+      ? path.normalize(configured)
+      : resolvePathFromAgentDir(configured)
   }
 
-  return path.join(getAgentDir(), "state", EXTENSION_ID);
+  return defaultStateDir()
 }
 
 function getStatePath(sessionId: string): string {
-  return path.join(getStateDir(), `${sessionId}.json`);
+  return path.join(getStateDir(), `${sessionId}.json`)
+}
+
+function getLegacyStatePath(sessionId: string): string {
+  return path.join(legacyStateDir(), `${sessionId}.json`)
+}
+
+function parseState(raw: string): SessionUndoState {
+  const parsed = JSON.parse(raw) as SessionUndoState
+  if (!parsed || !Array.isArray(parsed.stack)) {
+    return { stack: [], history: [] }
+  }
+
+  const stack = parsed.stack.filter((item) => item && Array.isArray(item.files)).slice(-MAX_STACK)
+  const history = Array.isArray(parsed.history)
+    ? parsed.history
+        .filter(
+          (item) =>
+            item &&
+            ((item.type === 'capture' && item.operation && Array.isArray(item.operation.files)) ||
+              (item.type === 'undo' && Array.isArray(item.operationIds)))
+        )
+        .slice(-MAX_HISTORY)
+    : []
+  return { stack, history }
 }
 
 export function ensureDir(dir: string): void {
-  fs.mkdirSync(dir, { recursive: true });
+  fs.mkdirSync(dir, { recursive: true })
 }
 
 export function readTextFile(absPath: string): string | undefined {
   try {
-    return fs.readFileSync(absPath, "utf8");
+    return fs.readFileSync(absPath, 'utf8')
   } catch {
-    return undefined;
+    return undefined
   }
 }
 
 export function resolveToolPath(cwd: string, inputPath: string): string {
-  return path.isAbsolute(inputPath) ? path.normalize(inputPath) : path.resolve(cwd, inputPath);
+  return path.isAbsolute(inputPath) ? path.normalize(inputPath) : path.resolve(cwd, inputPath)
 }
 
 export function loadState(sessionId: string): SessionUndoState {
   try {
-    const raw = fs.readFileSync(getStatePath(sessionId), "utf8");
-    const parsed = JSON.parse(raw) as SessionUndoState;
-    if (!parsed || !Array.isArray(parsed.stack)) {
-      return { stack: [], history: [] };
-    }
-
-    const stack = parsed.stack.filter((item) => item && Array.isArray(item.files)).slice(-MAX_STACK);
-    const history = Array.isArray(parsed.history)
-      ? parsed.history
-          .filter(
-            (item) =>
-              item &&
-              ((item.type === "capture" && item.operation && Array.isArray(item.operation.files)) ||
-                (item.type === "undo" && Array.isArray(item.operationIds))),
-          )
-          .slice(-MAX_HISTORY)
-      : [];
-    return { stack, history };
+    return parseState(fs.readFileSync(getStatePath(sessionId), 'utf8'))
   } catch {
-    return { stack: [], history: [] };
+    try {
+      return parseState(fs.readFileSync(getLegacyStatePath(sessionId), 'utf8'))
+    } catch {
+      return { stack: [], history: [] }
+    }
   }
 }
 
 export function saveState(sessionId: string, state: SessionUndoState): void {
-  ensureDir(getStateDir());
-  const statePath = getStatePath(sessionId);
-  const tempPath = `${statePath}.tmp`;
+  ensureDir(getStateDir())
+  const statePath = getStatePath(sessionId)
+  const tempPath = `${statePath}.tmp`
   fs.writeFileSync(
     tempPath,
-    JSON.stringify({ stack: state.stack.slice(-MAX_STACK), history: state.history.slice(-MAX_HISTORY) }),
-    "utf8",
-  );
+    JSON.stringify({
+      stack: state.stack.slice(-MAX_STACK),
+      history: state.history.slice(-MAX_HISTORY)
+    }),
+    'utf8'
+  )
   try {
-    fs.renameSync(tempPath, statePath);
+    fs.renameSync(tempPath, statePath)
   } catch {
-    fs.rmSync(statePath, { force: true });
-    fs.renameSync(tempPath, statePath);
+    fs.rmSync(statePath, { force: true })
+    fs.renameSync(tempPath, statePath)
   }
 }
 
 function getBranchEntryIds(sessionManager: {
-  getBranch?: () => SessionEntryLike[];
-  getEntries(): SessionEntryLike[];
+  getBranch?: () => SessionEntryLike[]
+  getEntries(): SessionEntryLike[]
 }): Set<string> {
-  const entries = sessionManager.getBranch ? sessionManager.getBranch() : sessionManager.getEntries();
-  return new Set(entries.map((entry) => entry.id).filter((id): id is string => typeof id === "string"));
+  const entries = sessionManager.getBranch
+    ? sessionManager.getBranch()
+    : sessionManager.getEntries()
+  return new Set(
+    entries.map((entry) => entry.id).filter((id): id is string => typeof id === 'string')
+  )
 }
 
 export function rebuildStackFromHistory(
   state: SessionUndoState,
-  sessionManager: { getBranch?: () => SessionEntryLike[]; getEntries(): SessionEntryLike[] },
+  sessionManager: { getBranch?: () => SessionEntryLike[]; getEntries(): SessionEntryLike[] }
 ): void {
   if (state.history.length === 0) {
-    return;
+    return
   }
 
-  const branchEntryIds = getBranchEntryIds(sessionManager);
-  const stack: UndoOperation[] = [];
+  const branchEntryIds = getBranchEntryIds(sessionManager)
+  const stack: UndoOperation[] = []
   for (const record of state.history) {
-    const recordEntryId = record.entryId ?? (record.type === "capture" ? record.operation.sessionEntryId : undefined);
+    const recordEntryId =
+      record.entryId ?? (record.type === 'capture' ? record.operation.sessionEntryId : undefined)
     if (recordEntryId && !branchEntryIds.has(recordEntryId)) {
-      continue;
+      continue
     }
 
-    if (record.type === "capture") {
-      stack.push(record.operation);
-      continue;
+    if (record.type === 'capture') {
+      stack.push(record.operation)
+      continue
     }
 
-    const undone = new Set(record.operationIds);
+    const undone = new Set(record.operationIds)
     for (let index = stack.length - 1; index >= 0; index--) {
       if (undone.has(stack[index]?.id)) {
-        stack.splice(index, 1);
+        stack.splice(index, 1)
       }
     }
   }
 
-  state.stack = stack.slice(-MAX_STACK);
+  state.stack = stack.slice(-MAX_STACK)
 }
 
 function operationsTouchingPath(stack: UndoOperation[], absPath: string): UndoOperation[] {
-  return stack.filter((operation) => operation.files.some((file) => file.absPath === absPath));
+  return stack.filter((operation) => operation.files.some((file) => file.absPath === absPath))
 }
 
 function previousFileState(file: FileSnapshot): PlannedFileState {
   if (file.previousExists) {
-    return { exists: true, content: file.previousContent ?? "" };
+    return { exists: true, content: file.previousContent ?? '' }
   }
-  return { exists: false };
+  return { exists: false }
 }
 
 function afterFileState(file: FileSnapshot): PlannedFileState {
   if (file.afterExists === undefined && file.afterContent === undefined) {
-    return { unknown: true };
+    return { unknown: true }
   }
   if (file.afterExists === false) {
-    return { exists: false };
+    return { exists: false }
   }
-  return { exists: true, content: file.afterContent ?? "" };
+  return { exists: true, content: file.afterContent ?? '' }
 }
 
-function desiredFileState(previousStack: UndoOperation[], nextStack: UndoOperation[], absPath: string): PlannedFileState | undefined {
-  const nextOps = operationsTouchingPath(nextStack, absPath);
+function desiredFileState(
+  previousStack: UndoOperation[],
+  nextStack: UndoOperation[],
+  absPath: string
+): PlannedFileState | undefined {
+  const nextOps = operationsTouchingPath(nextStack, absPath)
   if (nextOps.length > 0) {
-    let state: PlannedFileState | undefined;
+    let state: PlannedFileState | undefined
     for (const operation of nextOps) {
-      const file = operation.files.find((item) => item.absPath === absPath);
+      const file = operation.files.find((item) => item.absPath === absPath)
       if (!file) {
-        continue;
+        continue
       }
       if (!state) {
-        state = previousFileState(file);
+        state = previousFileState(file)
       }
-      const after = afterFileState(file);
-      if ("unknown" in after) {
-        return { unknown: true };
+      const after = afterFileState(file)
+      if ('unknown' in after) {
+        return { unknown: true }
       }
-      state = after;
+      state = after
     }
-    return state;
+    return state
   }
 
-  const previousOps = operationsTouchingPath(previousStack, absPath);
-  const first = previousOps[0]?.files.find((item) => item.absPath === absPath);
-  return first ? previousFileState(first) : undefined;
+  const previousOps = operationsTouchingPath(previousStack, absPath)
+  const first = previousOps[0]?.files.find((item) => item.absPath === absPath)
+  return first ? previousFileState(first) : undefined
 }
 
 export function planTreeFileCheckout(
   previousStack: UndoOperation[],
-  nextStack: UndoOperation[],
+  nextStack: UndoOperation[]
 ): FileCheckoutAction[] {
-  const paths = new Set<string>();
+  const paths = new Set<string>()
   for (const operation of [...previousStack, ...nextStack]) {
     for (const file of operation.files) {
-      paths.add(file.absPath);
+      paths.add(file.absPath)
     }
   }
 
-  const actions: FileCheckoutAction[] = [];
+  const actions: FileCheckoutAction[] = []
   for (const absPath of paths) {
-    const desired = desiredFileState(previousStack, nextStack, absPath);
-    if (!desired || "unknown" in desired) {
-      continue;
+    const desired = desiredFileState(previousStack, nextStack, absPath)
+    if (!desired || 'unknown' in desired) {
+      continue
     }
     if (desired.exists) {
-      actions.push({ kind: "write", absPath, content: desired.content });
+      actions.push({ kind: 'write', absPath, content: desired.content })
     } else {
-      actions.push({ kind: "delete", absPath });
+      actions.push({ kind: 'delete', absPath })
     }
   }
-  return actions;
+  return actions
 }
 
 function fileMatchesState(absPath: string, state: PlannedFileState): boolean {
-  const current = readTextFile(absPath);
-  if ("unknown" in state) {
-    return true;
+  const current = readTextFile(absPath)
+  if ('unknown' in state) {
+    return true
   }
   if (state.exists) {
-    return current === state.content;
+    return current === state.content
   }
-  return current === undefined;
+  return current === undefined
 }
 
 function knownFileStates(file: FileSnapshot): PlannedFileState[] {
-  const states: PlannedFileState[] = [previousFileState(file)];
-  const after = afterFileState(file);
-  if (!("unknown" in after)) {
-    states.push(after);
+  const states: PlannedFileState[] = [previousFileState(file)]
+  const after = afterFileState(file)
+  if (!('unknown' in after)) {
+    states.push(after)
   }
-  return states;
+  return states
 }
 
 export function isUntrackedDiskEdit(
   absPath: string,
   previousStack: UndoOperation[],
-  nextStack: UndoOperation[],
+  nextStack: UndoOperation[]
 ): boolean {
-  const known = new Map<string, PlannedFileState>();
+  const known = new Map<string, PlannedFileState>()
   for (const operation of [...previousStack, ...nextStack]) {
-    const file = operation.files.find((item) => item.absPath === absPath);
+    const file = operation.files.find((item) => item.absPath === absPath)
     if (!file) {
-      continue;
+      continue
     }
     for (const state of knownFileStates(file)) {
-      const key = "exists" in state && state.exists ? `write:${state.content}` : "delete";
-      known.set(key, state);
+      const key = 'exists' in state && state.exists ? `write:${state.content}` : 'delete'
+      known.set(key, state)
     }
   }
   if (known.size === 0) {
-    return false;
+    return false
   }
-  return ![...known.values()].some((state) => fileMatchesState(absPath, state));
+  return ![...known.values()].some((state) => fileMatchesState(absPath, state))
 }
 
 export function findUntrackedDiskEdits(
   previousStack: UndoOperation[],
-  nextStack: UndoOperation[],
+  nextStack: UndoOperation[]
 ): string[] {
-  const paths = new Set<string>();
+  const paths = new Set<string>()
   for (const operation of [...previousStack, ...nextStack]) {
     for (const file of operation.files) {
-      paths.add(file.absPath);
+      paths.add(file.absPath)
     }
   }
-  return [...paths].filter((absPath) => isUntrackedDiskEdit(absPath, previousStack, nextStack));
+  return [...paths].filter((absPath) => isUntrackedDiskEdit(absPath, previousStack, nextStack))
 }
 
 export function applyTreeFileCheckout(
   previousStack: UndoOperation[],
   nextStack: UndoOperation[],
   cwd: string,
-  options?: { skipUntracked?: boolean },
+  options?: { skipUntracked?: boolean }
 ): string[] {
-  const restored: string[] = [];
-  const skipUntracked = options?.skipUntracked ?? true;
+  const restored: string[] = []
+  const skipUntracked = options?.skipUntracked ?? true
   for (const action of planTreeFileCheckout(previousStack, nextStack)) {
     if (skipUntracked && isUntrackedDiskEdit(action.absPath, previousStack, nextStack)) {
-      continue;
+      continue
     }
-    const label = path.relative(cwd, action.absPath) || action.absPath;
-    if (action.kind === "write") {
-      const current = readTextFile(action.absPath);
+    const label = path.relative(cwd, action.absPath) || action.absPath
+    if (action.kind === 'write') {
+      const current = readTextFile(action.absPath)
       if (current === action.content) {
-        continue;
+        continue
       }
-      ensureDir(path.dirname(action.absPath));
-      fs.writeFileSync(action.absPath, action.content, "utf8");
-      restored.push(label);
-      continue;
+      ensureDir(path.dirname(action.absPath))
+      fs.writeFileSync(action.absPath, action.content, 'utf8')
+      restored.push(label)
+      continue
     }
 
     if (!fs.existsSync(action.absPath)) {
-      continue;
+      continue
     }
-    fs.unlinkSync(action.absPath);
-    restored.push(`${label} (deleted)`);
+    fs.unlinkSync(action.absPath)
+    restored.push(`${label} (deleted)`)
   }
-  return restored;
+  return restored
 }

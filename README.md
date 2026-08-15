@@ -18,19 +18,19 @@ Pi’s built-in `/rewind` and `/tree` only move **conversation** history. They d
 - Keeps undo limited to changes it captured itself.
 
 The slash command is `/undo`. The model-facing tool is `undo_files`. Undo state
-stays in `~/.pi/agent/state/reverse-last`, so history from the original
-extension or from `pi-extension-reverse-last-tree` is reused.
+stays in `~/.pi/agent/state/rewind-unwind`. Existing files in
+`~/.pi/agent/state/reverse-last` are still read.
 
 ## Difference from the original
 
-|                       | `@firstpick/pi-extension-reverse-last`          | `pi-rewind-unwind`                                      |
-| --------------------- | ----------------------------------------------- | ------------------------------------------------------- |
-| Command               | `/reverse-last`                                 | `/undo`                                                 |
-| What it undoes        | Pi `write` / `edit` file changes                | Same                                                    |
-| `/tree`               | Conversation only                               | Conversation **and** captured files                     |
-| Switching branches    | History from other branches stays in the picker | Files and undo history follow the active `/tree` branch |
-| Returning to a branch | N/A                                             | Restores that branch’s files and undo history           |
-| State directory       | `~/.pi/agent/state/reverse-last`                | Same path, compatible                                   |
+|                       | `@firstpick/pi-extension-reverse-last`          | `pi-rewind-unwind`                                             |
+| --------------------- | ----------------------------------------------- | -------------------------------------------------------------- |
+| Command               | `/reverse-last`                                 | `/undo`                                                        |
+| What it undoes        | Pi `write` / `edit` file changes                | Same                                                           |
+| `/tree`               | Conversation only                               | Conversation **and** captured files                            |
+| Switching branches    | History from other branches stays in the picker | Files and undo history follow the active `/tree` branch        |
+| Returning to a branch | N/A                                             | Restores that branch’s files and undo history                  |
+| State directory       | `~/.pi/agent/state/reverse-last`                | `~/.pi/agent/state/rewind-unwind` (still reads the old folder) |
 
 Source: [github.com/itisvincent/pi-rewind-unwind](https://github.com/itisvincent/pi-rewind-unwind)
 
@@ -71,12 +71,12 @@ matches either captured snapshot — for example after an editor or bash edit �
 
 No setup is required. Undo history is kept only for the current Pi session unless you configure another state directory.
 
-The optional `PI_REVERSE_LAST_STATE_DIR` setting from the original extension is
-still supported.
+The optional `PI_REWIND_UNWIND_STATE_DIR` setting overrides the state folder.
+`PI_REVERSE_LAST_STATE_DIR` from the original extension is still accepted.
 
 ## Technical details
 
-Undo state is stored under `~/.pi/agent/state/reverse-last` by default. Each
+Undo state is stored under `~/.pi/agent/state/rewind-unwind` by default. Each
 capture stores the file’s before and after text plus the session-tree entry ID.
 On `session_tree`, captures that belong to the new branch are replayed onto
 disk, and captures that no longer belong are reverted.
