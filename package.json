@@ -1,6 +1,6 @@
 {
   "name": "pi-rewind-unwind",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "Undo Pi write/edit file changes via /undo, and restore those files when you jump with /tree.",
   "keywords": [
     "extension",

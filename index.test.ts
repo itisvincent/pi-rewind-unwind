@@ -3,10 +3,12 @@ import * as os from 'node:os'
 import * as path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
+  adoptUntrackedDiskEdits,
   applyTreeFileCheckout,
   findUntrackedDiskEdits,
   loadState,
   planTreeFileCheckout,
+  plannedTreeFileChanges,
   rebuildStackFromHistory,
   saveState,
   type UndoOperation
@@ -309,6 +311,41 @@ describe('disk checkout', () => {
 
     expect(applyTreeFileCheckout([edit], [], cwd, { skipUntracked: false })).toEqual(['app.ts'])
     expect(fs.readFileSync(absPath, 'utf8')).toBe('old')
+  })
+
+  it('lists files that /tree would change so the user can keep conversation only', () => {
+    const cwd = tempDir()
+    const absPath = path.join(cwd, 'app.ts')
+    fs.writeFileSync(absPath, 'new', 'utf8')
+    const edit = fileOperation(
+      'edit',
+      absPath,
+      { exists: true, content: 'old' },
+      { exists: true, content: 'new' }
+    )
+
+    expect(plannedTreeFileChanges([edit], [])).toEqual([{ kind: 'write', absPath, content: 'old' }])
+    expect(plannedTreeFileChanges([edit], [edit])).toEqual([])
+  })
+
+  it('adopts current disk text so /tree stops treating the file as untracked', () => {
+    const cwd = tempDir()
+    const absPath = path.join(cwd, 'app.ts')
+    fs.writeFileSync(absPath, 'editor-change', 'utf8')
+    const edit = fileOperation(
+      'edit',
+      absPath,
+      { exists: true, content: 'old' },
+      { exists: true, content: 'new' }
+    )
+    const stack = [edit]
+
+    expect(findUntrackedDiskEdits(stack, [])).toEqual([absPath])
+    expect(adoptUntrackedDiskEdits(stack, [absPath])).toBe(1)
+    expect(edit.files[0]?.previousContent).toBe('editor-change')
+    expect(edit.files[0]?.afterContent).toBe('editor-change')
+    expect(findUntrackedDiskEdits(stack, [])).toEqual([])
+    expect(plannedTreeFileChanges(stack, [])).toEqual([])
   })
 })
 

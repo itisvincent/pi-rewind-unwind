@@ -84,7 +84,12 @@ function getLegacyStatePath(sessionId: string): string {
 }
 
 function parseState(raw: string): SessionUndoState {
-  const parsed = JSON.parse(raw) as SessionUndoState
+  let parsed: SessionUndoState
+  try {
+    parsed = JSON.parse(raw) as SessionUndoState
+  } catch {
+    return { stack: [], history: [] }
+  }
   if (!parsed || !Array.isArray(parsed.stack)) {
     return { stack: [], history: [] }
   }
@@ -328,6 +333,52 @@ export function findUntrackedDiskEdits(
   return [...paths].filter((absPath) => isUntrackedDiskEdit(absPath, previousStack, nextStack))
 }
 
+function adoptDiskIntoSnapshot(file: FileSnapshot, current: string | undefined): void {
+  if (current === undefined) {
+    file.previousExists = false
+    file.previousContent = undefined
+    file.afterExists = false
+    file.afterContent = undefined
+    return
+  }
+  file.previousExists = true
+  file.previousContent = current
+  file.afterExists = true
+  file.afterContent = current
+}
+
+export function adoptUntrackedDiskEdits(operations: UndoOperation[], absPaths: string[]): number {
+  const targets = new Set(absPaths)
+  let updated = 0
+  for (const operation of operations) {
+    for (const file of operation.files) {
+      if (!targets.has(file.absPath)) {
+        continue
+      }
+      adoptDiskIntoSnapshot(file, readTextFile(file.absPath))
+      updated += 1
+    }
+  }
+  return updated
+}
+
+export function plannedTreeFileChanges(
+  previousStack: UndoOperation[],
+  nextStack: UndoOperation[],
+  options?: { skipUntracked?: boolean }
+): FileCheckoutAction[] {
+  const skipUntracked = options?.skipUntracked ?? true
+  return planTreeFileCheckout(previousStack, nextStack).filter((action) => {
+    if (skipUntracked && isUntrackedDiskEdit(action.absPath, previousStack, nextStack)) {
+      return false
+    }
+    if (action.kind === 'write') {
+      return readTextFile(action.absPath) !== action.content
+    }
+    return fs.existsSync(action.absPath)
+  })
+}
+
 export function applyTreeFileCheckout(
   previousStack: UndoOperation[],
   nextStack: UndoOperation[],
@@ -336,10 +387,7 @@ export function applyTreeFileCheckout(
 ): string[] {
   const restored: string[] = []
   const skipUntracked = options?.skipUntracked ?? true
-  for (const action of planTreeFileCheckout(previousStack, nextStack)) {
-    if (skipUntracked && isUntrackedDiskEdit(action.absPath, previousStack, nextStack)) {
-      continue
-    }
+  for (const action of plannedTreeFileChanges(previousStack, nextStack, { skipUntracked })) {
     const label = path.relative(cwd, action.absPath) || action.absPath
     if (action.kind === 'write') {
       const current = readTextFile(action.absPath)

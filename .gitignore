@@ -1,3 +1,5 @@
 node_modules
 .vite
 package-lock.json
+tree-*.txt
+VERIFY-UNDO.txt
