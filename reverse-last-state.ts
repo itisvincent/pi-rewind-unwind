@@ -40,6 +40,8 @@ export type UndoHistoryRecord =
 export type SessionUndoState = {
   stack: UndoOperation[]
   history: UndoHistoryRecord[]
+  /** Files the user chose to leave deleted after an outside (non-pi) deletion. */
+  pins?: string[]
 }
 
 export type SessionEntryLike = {
@@ -105,7 +107,10 @@ function parseState(raw: string): SessionUndoState {
         )
         .slice(-MAX_HISTORY)
     : []
-  return { stack, history }
+  const pins = Array.isArray(parsed.pins)
+    ? parsed.pins.filter((item): item is string => typeof item === 'string')
+    : []
+  return { stack, history, pins }
 }
 
 export function ensureDir(dir: string): void {
@@ -144,7 +149,8 @@ export function saveState(sessionId: string, state: SessionUndoState): void {
     tempPath,
     JSON.stringify({
       stack: state.stack.slice(-MAX_STACK),
-      history: state.history.slice(-MAX_HISTORY)
+      history: state.history.slice(-MAX_HISTORY),
+      pins: state.pins ?? []
     }),
     'utf8'
   )
@@ -320,9 +326,63 @@ export function isUntrackedDiskEdit(
   return ![...known.values()].some((state) => fileMatchesState(absPath, state))
 }
 
+/** A pin is honored only while the file is still absent from disk. */
+export function isPinnedDeleted(pins: string[] | undefined, absPath: string): boolean {
+  return (pins ?? []).includes(absPath) && readTextFile(absPath) === undefined
+}
+
+/**
+ * The file is gone from disk, but a capture still on either branch claims it
+ * should exist (afterExists). The plugin itself only deletes files while popping
+ * the operation that created them, so this means something outside pi deleted it.
+ */
+export function isOutsideDeletion(
+  absPath: string,
+  previousStack: UndoOperation[],
+  nextStack: UndoOperation[],
+  pins?: string[]
+): boolean {
+  if (isPinnedDeleted(pins, absPath)) {
+    return false
+  }
+  if (readTextFile(absPath) !== undefined) {
+    return false
+  }
+  return [...previousStack, ...nextStack].some((operation) =>
+    operation.files.some((file) => file.absPath === absPath && file.afterExists === true)
+  )
+}
+
+/** Files deleted outside pi that this jump's plan would silently recreate. */
+export function findOutsideDeletions(
+  previousStack: UndoOperation[],
+  nextStack: UndoOperation[],
+  pins?: string[]
+): string[] {
+  const deletions: string[] = []
+  for (const action of planTreeFileCheckout(previousStack, nextStack)) {
+    if (action.kind !== 'write') {
+      continue
+    }
+    if (isOutsideDeletion(action.absPath, previousStack, nextStack, pins)) {
+      deletions.push(action.absPath)
+    }
+  }
+  return deletions
+}
+
+/** Drop pins for files that reappeared on disk (the deletion was undone). */
+export function pruneStalePins(state: SessionUndoState): void {
+  if (!state.pins) {
+    return
+  }
+  state.pins = state.pins.filter((absPath) => readTextFile(absPath) === undefined)
+}
+
 export function findUntrackedDiskEdits(
   previousStack: UndoOperation[],
-  nextStack: UndoOperation[]
+  nextStack: UndoOperation[],
+  pins?: string[]
 ): string[] {
   const paths = new Set<string>()
   for (const operation of [...previousStack, ...nextStack]) {
@@ -330,7 +390,12 @@ export function findUntrackedDiskEdits(
       paths.add(file.absPath)
     }
   }
-  return [...paths].filter((absPath) => isUntrackedDiskEdit(absPath, previousStack, nextStack))
+  return [...paths].filter(
+    (absPath) =>
+      !isPinnedDeleted(pins, absPath) &&
+      !isOutsideDeletion(absPath, previousStack, nextStack, pins) &&
+      isUntrackedDiskEdit(absPath, previousStack, nextStack)
+  )
 }
 
 function adoptDiskIntoSnapshot(file: FileSnapshot, current: string | undefined): void {
@@ -365,11 +430,19 @@ export function adoptUntrackedDiskEdits(operations: UndoOperation[], absPaths: s
 export function plannedTreeFileChanges(
   previousStack: UndoOperation[],
   nextStack: UndoOperation[],
-  options?: { skipUntracked?: boolean }
+  options?: { skipUntracked?: boolean; pins?: string[]; allowOutsideDeletions?: boolean }
 ): FileCheckoutAction[] {
   const skipUntracked = options?.skipUntracked ?? true
+  const allowOutsideDeletions = options?.allowOutsideDeletions ?? false
   return planTreeFileCheckout(previousStack, nextStack).filter((action) => {
-    if (skipUntracked && isUntrackedDiskEdit(action.absPath, previousStack, nextStack)) {
+    if (isPinnedDeleted(options?.pins, action.absPath)) {
+      return false
+    }
+    const outside = isOutsideDeletion(action.absPath, previousStack, nextStack, options?.pins)
+    if (outside && !allowOutsideDeletions) {
+      return false
+    }
+    if (skipUntracked && !outside && isUntrackedDiskEdit(action.absPath, previousStack, nextStack)) {
       return false
     }
     if (action.kind === 'write') {
@@ -383,11 +456,10 @@ export function applyTreeFileCheckout(
   previousStack: UndoOperation[],
   nextStack: UndoOperation[],
   cwd: string,
-  options?: { skipUntracked?: boolean }
+  options?: { skipUntracked?: boolean; pins?: string[]; allowOutsideDeletions?: boolean }
 ): string[] {
   const restored: string[] = []
-  const skipUntracked = options?.skipUntracked ?? true
-  for (const action of plannedTreeFileChanges(previousStack, nextStack, { skipUntracked })) {
+  for (const action of plannedTreeFileChanges(previousStack, nextStack, options)) {
     const label = path.relative(cwd, action.absPath) || action.absPath
     if (action.kind === 'write') {
       const current = readTextFile(action.absPath)

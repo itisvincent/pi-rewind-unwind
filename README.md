@@ -50,6 +50,13 @@ snapshots are updated to match disk so that warning stays quiet. Saying no
 to restoring tracked files only skips the checkout; the snapshots stay so a
 later jump can still restore them. Shell-only changes are not restored.
 
+**Files deleted outside Pi** are detected at jump time: if a captured file is
+gone from disk while its captures say it should exist, `/tree` asks whether to
+recreate it for that jump or leave it deleted. "Leave deleted" is remembered
+per file (a pin) so Pi stops asking until the file changes again — either a
+new `write` / `edit` capture touches it, or it reappears on disk. Files that
+were never captured by Pi cannot be restored.
+
 **Manual undo**
 
 - `/undo` — preview and undo captured file changes on the active branch

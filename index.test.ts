@@ -5,10 +5,12 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   adoptUntrackedDiskEdits,
   applyTreeFileCheckout,
+  findOutsideDeletions,
   findUntrackedDiskEdits,
   loadState,
   planTreeFileCheckout,
   plannedTreeFileChanges,
+  pruneStalePins,
   rebuildStackFromHistory,
   saveState,
   type UndoOperation
@@ -16,6 +18,7 @@ import {
 import {
   captureTurnLeafId,
   recordCapturedOperation,
+  undoRecentOperations,
   undoSelectedOperations
 } from './reverse-last-capture'
 import reverseLastExtension from './index'
@@ -349,6 +352,104 @@ describe('disk checkout', () => {
   })
 })
 
+describe('outside deletions', () => {
+  const dirs: string[] = []
+
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  function tempDir(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-rewind-unwind-'))
+    dirs.push(dir)
+    return dir
+  }
+
+  it('detects a bash-deleted created file and keeps it out of the silent plan', () => {
+    const cwd = tempDir()
+    const absPath = path.join(cwd, 'created.ts')
+    const created = fileOperation(
+      'create',
+      absPath,
+      { exists: false },
+      { exists: true, content: 'hello' }
+    )
+
+    expect(findOutsideDeletions([], [created])).toEqual([absPath])
+    expect(plannedTreeFileChanges([], [created])).toEqual([])
+    expect(plannedTreeFileChanges([], [created], { allowOutsideDeletions: true })).toEqual([
+      { kind: 'write', absPath, content: 'hello' }
+    ])
+  })
+
+  it('routes a bash-deleted pre-existing file to the deletion dialog, not the untracked dialog', () => {
+    const cwd = tempDir()
+    const absPath = path.join(cwd, 'app.ts')
+    const edit = fileOperation(
+      'edit',
+      absPath,
+      { exists: true, content: 'old' },
+      { exists: true, content: 'new' }
+    )
+
+    expect(findOutsideDeletions([edit], [])).toEqual([absPath])
+    expect(findUntrackedDiskEdits([edit], [])).toEqual([])
+    expect(plannedTreeFileChanges([edit], [])).toEqual([])
+  })
+
+  it('skips pinned files until they change again', () => {
+    const cwd = tempDir()
+    const absPath = path.join(cwd, 'created.ts')
+    const created = fileOperation(
+      'create',
+      absPath,
+      { exists: false },
+      { exists: true, content: 'hello' }
+    )
+
+    expect(findOutsideDeletions([], [created], [absPath])).toEqual([])
+    expect(findUntrackedDiskEdits([created], [], [absPath])).toEqual([])
+    expect(plannedTreeFileChanges([], [created], { pins: [absPath] })).toEqual([])
+    expect(plannedTreeFileChanges([], [created], { pins: [absPath], allowOutsideDeletions: true })).toEqual(
+      []
+    )
+
+    fs.writeFileSync(absPath, 'recreated by user', 'utf8')
+    const state = { stack: [] as UndoOperation[], history: [] as never[], pins: [absPath] }
+    pruneStalePins(state)
+    expect(state.pins).toEqual([])
+  })
+
+  it('unpins a file when a new capture touches it', () => {
+    const state = { stack: [] as UndoOperation[], history: [] as never[], pins: ['/repo/app.ts'] }
+    recordCapturedOperation(
+      state,
+      fileOperation(
+        'write',
+        '/repo/app.ts',
+        { exists: true, content: 'old' },
+        { exists: true, content: 'new' }
+      ),
+      'leaf-1'
+    )
+
+    expect(state.pins).toEqual([])
+  })
+
+  it('round-trips pins through saveState and loadState', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-rewind-unwind-state-'))
+    dirs.push(dir)
+    process.env.PI_REVERSE_LAST_STATE_DIR = dir
+
+    saveState('session-pins', { stack: [], history: [], pins: ['/repo/app.ts'] })
+
+    expect(loadState('session-pins').pins).toEqual(['/repo/app.ts'])
+    delete process.env.PI_REVERSE_LAST_STATE_DIR
+  })
+})
+
 describe('selected undo', () => {
   const dirs: string[] = []
 
@@ -546,5 +647,261 @@ describe('installed /undo command', () => {
 
     await commands.get('undo')?.handler('1', ctx)
     expect(fs.readFileSync(absPath, 'utf8')).toBe('before\n')
+  })
+})
+
+describe('outside deletion /tree flow', () => {
+  const dirs: string[] = []
+
+  afterEach(() => {
+    delete process.env.PI_REVERSE_LAST_STATE_DIR
+    for (const dir of dirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  async function setup(answers: boolean[]) {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-rewind-unwind-tree-'))
+    dirs.push(cwd)
+    const stateDir = path.join(cwd, 'state')
+    fs.mkdirSync(stateDir, { recursive: true })
+    process.env.PI_REVERSE_LAST_STATE_DIR = stateDir
+    const absPath = path.join(cwd, 'note.txt')
+    fs.writeFileSync(absPath, 'before\n', 'utf8')
+
+    const handlers = new Map<
+      string,
+      (event: Record<string, unknown>, ctx: unknown) => Promise<void> | void
+    >()
+    let leafId: string | null = 'assistant-leaf'
+    const entries = [
+      { id: 'root', type: 'message', message: { role: 'user', timestamp: Date.now() } },
+      { id: 'assistant-leaf', type: 'message', message: { role: 'assistant', timestamp: Date.now() } }
+    ]
+    let confirmCalls = 0
+    const confirmTitles: string[] = []
+    const ctx = {
+      cwd,
+      hasUI: false,
+      waitForIdle: async () => {},
+      sessionManager: {
+        getSessionId: () => 'tree-session',
+        getLeafId: () => leafId,
+        getEntries: () => entries,
+        getBranch: () => entries
+      },
+      ui: {
+        notify() {},
+        async confirm(title: string) {
+          const answer = answers[Math.min(confirmCalls, answers.length - 1)]
+          confirmCalls += 1
+          confirmTitles.push(title)
+          return answer
+        }
+      }
+    }
+
+    reverseLastExtension({
+      on(
+        event: string,
+        handler: (event: Record<string, unknown>, ctx: unknown) => Promise<void> | void
+      ) {
+        handlers.set(event, handler)
+      },
+      appendEntry() {
+        leafId = 'capture-card'
+      },
+      registerCommand() {},
+      registerTool() {}
+    } as never)
+
+    await handlers.get('session_start')?.({}, ctx)
+    await handlers.get('tool_call')?.(
+      { toolCallId: 'write-1', toolName: 'write', input: { path: 'note.txt' } },
+      ctx
+    )
+    fs.writeFileSync(absPath, 'after\n', 'utf8')
+    await handlers.get('tool_result')?.({ toolCallId: 'write-1', isError: false }, ctx)
+
+    const jump = () =>
+      handlers.get('session_tree')?.({ oldLeafId: 'root', newLeafId: 'assistant-leaf' }, ctx)
+    const write = async (id: string, content: string) => {
+      await handlers.get('tool_call')?.(
+        { toolCallId: id, toolName: 'write', input: { path: 'note.txt' } },
+        ctx
+      )
+      fs.writeFileSync(absPath, content, 'utf8')
+      await handlers.get('tool_result')?.({ toolCallId: id, isError: false }, ctx)
+    }
+
+    return {
+      absPath,
+      jump,
+      write,
+      getConfirmCalls: () => confirmCalls,
+      getConfirmTitles: () => confirmTitles
+    }
+  }
+
+  it('asks once and pins on leave-deleted, staying silent on later jumps', async () => {
+    const { absPath, jump, getConfirmCalls, getConfirmTitles } = await setup([false])
+    fs.rmSync(absPath) // bash deletion
+
+    await jump()
+
+    expect(getConfirmTitles()).toEqual(['Files deleted outside pi'])
+    expect(fs.existsSync(absPath)).toBe(false)
+    expect(loadState('tree-session').pins).toEqual([absPath])
+
+    await jump()
+    await jump()
+
+    expect(getConfirmCalls()).toBe(1)
+    expect(fs.existsSync(absPath)).toBe(false)
+  })
+
+  it('recreates on consent and restores the node content', async () => {
+    const { absPath, jump, getConfirmCalls, getConfirmTitles } = await setup([true, true])
+    fs.rmSync(absPath) // bash deletion
+
+    await jump()
+
+    expect(getConfirmTitles()).toEqual(['Files deleted outside pi', 'Restore files?'])
+    expect(getConfirmCalls()).toBe(2)
+    expect(fs.readFileSync(absPath, 'utf8')).toBe('after\n')
+    expect(loadState('tree-session').pins).toEqual([])
+  })
+
+  it('unpins when a new capture touches the file, then asks again after another deletion', async () => {
+    const { absPath, jump, write, getConfirmCalls } = await setup([false, false])
+    fs.rmSync(absPath) // bash deletion
+    await jump()
+    expect(getConfirmCalls()).toBe(1)
+    expect(loadState('tree-session').pins).toEqual([absPath])
+
+    // pi writes the file again: the new capture unpins it
+    await write('write-2', 'revived\n')
+    expect(loadState('tree-session').pins).toEqual([])
+
+    fs.rmSync(absPath) // deleted outside again
+    await jump()
+    expect(getConfirmCalls()).toBe(2)
+  })
+
+  it('reproduces the handover scenario: backward jump silent, forward jump asks once', async () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-rewind-unwind-branch-'))
+    dirs.push(cwd)
+    const stateDir = path.join(cwd, 'state')
+    fs.mkdirSync(stateDir, { recursive: true })
+    process.env.PI_REVERSE_LAST_STATE_DIR = stateDir
+    const absPath = path.join(cwd, 'sim.ts')
+    const handlers = new Map<
+      string,
+      (event: Record<string, unknown>, ctx: unknown) => Promise<void> | void
+    >()
+    let leafId: string | null = 'assistant-leaf'
+    const rootEntry = { id: 'root', type: 'message', message: { role: 'user', timestamp: Date.now() } }
+    const captureEntry = {
+      id: 'assistant-leaf',
+      type: 'message',
+      message: { role: 'assistant', timestamp: Date.now() }
+    }
+    const branch: typeof rootEntry[] = [rootEntry, captureEntry]
+    let confirmCalls = 0
+    const ctx = {
+      cwd,
+      hasUI: false,
+      waitForIdle: async () => {},
+      sessionManager: {
+        getSessionId: () => 'branch-session',
+        getLeafId: () => leafId,
+        getEntries: () => branch,
+        getBranch: () => branch
+      },
+      ui: {
+        notify() {},
+        async confirm() {
+          confirmCalls += 1
+          return false
+        }
+      }
+    }
+
+    reverseLastExtension({
+      on(
+        event: string,
+        handler: (event: Record<string, unknown>, ctx: unknown) => Promise<void> | void
+      ) {
+        handlers.set(event, handler)
+      },
+      appendEntry() {
+        leafId = 'capture-card'
+      },
+      registerCommand() {},
+      registerTool() {}
+    } as never)
+
+    await handlers.get('session_start')?.({}, ctx)
+    // handover repro: pi writes the file (content A), then edits it (content B)
+    await handlers.get('tool_call')?.(
+      { toolCallId: 'write-1', toolName: 'write', input: { path: 'sim.ts' } },
+      ctx
+    )
+    fs.writeFileSync(absPath, 'content A', 'utf8')
+    await handlers.get('tool_result')?.({ toolCallId: 'write-1', isError: false }, ctx)
+    await handlers.get('tool_call')?.(
+      { toolCallId: 'edit-1', toolName: 'edit', input: { path: 'sim.ts' } },
+      ctx
+    )
+    fs.writeFileSync(absPath, 'content B', 'utf8')
+    await handlers.get('tool_result')?.({ toolCallId: 'edit-1', isError: false }, ctx)
+
+    fs.rmSync(absPath) // bash deletion, like the handover repro
+
+    // /tree jump to a node before the capture: branch no longer contains it
+    branch.splice(1)
+    await handlers.get('session_tree')?.({ oldLeafId: 'assistant-leaf', newLeafId: 'root' }, ctx)
+    expect(confirmCalls).toBe(0) // silent: nothing to change on disk
+    expect(fs.existsSync(absPath)).toBe(false)
+
+    // /tree jump forward to latest: the capture is back on the branch
+    branch.push(captureEntry)
+    await handlers.get('session_tree')?.({ oldLeafId: 'root', newLeafId: 'assistant-leaf' }, ctx)
+    expect(confirmCalls).toBe(1) // outside-deletion question, not a generic restore prompt
+    expect(loadState('branch-session').pins).toEqual([absPath])
+
+    // every later forward jump stays silent
+    await handlers.get('session_tree')?.({ oldLeafId: 'root', newLeafId: 'assistant-leaf' }, ctx)
+    expect(confirmCalls).toBe(1)
+  })
+})
+
+describe('undo after outside deletion', () => {
+  const dirs: string[] = []
+
+  afterEach(() => {
+    for (const dir of dirs.splice(0)) {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('still reports a create-undo as deleted when the file was bash-deleted afterwards', () => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'pi-rewind-unwind-undo-'))
+    dirs.push(cwd)
+    const absPath = path.join(cwd, 'sim.ts')
+    const created = fileOperation(
+      'create',
+      absPath,
+      { exists: false },
+      { exists: true, content: 'content A' }
+    )
+    const state = { stack: [created], history: [] as never[] }
+
+    const result = undoRecentOperations(state, cwd, 1, 'undo-leaf')
+
+    expect(result.steps).toBe(1)
+    expect(result.restored).toEqual([`${path.relative(cwd, absPath) || absPath} (deleted)`])
+    expect(fs.existsSync(absPath)).toBe(false)
+    expect(state.stack).toEqual([])
   })
 })

@@ -42,6 +42,11 @@ export function recordCapturedOperation(
   state.stack = state.stack.slice(-MAX_STACK);
   state.history.push({ type: "capture", entryId: sessionEntryId, operation: captured });
   state.history = state.history.slice(-MAX_HISTORY);
+  // A new capture means the file changed again: its "leave deleted" pin no longer applies.
+  if (state.pins) {
+    const touched = new Set(operation.files.map((file) => file.absPath));
+    state.pins = state.pins.filter((absPath) => !touched.has(absPath));
+  }
   return captured;
 }
 
@@ -100,7 +105,10 @@ export function undoSelectedOperations(
   }
 
   const remaining = state.stack.filter((operation) => !selectedIds.has(operation.id));
-  const restored = applyTreeFileCheckout(state.stack, remaining, cwd, { skipUntracked: false });
+  const restored = applyTreeFileCheckout(state.stack, remaining, cwd, {
+    skipUntracked: false,
+    pins: state.pins,
+  });
 
   state.stack = remaining;
   recordUndoHistory(state, sessionEntryId, selected.map((operation) => operation.id));

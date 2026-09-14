@@ -6,9 +6,11 @@ import { isToolCallEventType } from '@earendil-works/pi-coding-agent'
 import {
   adoptUntrackedDiskEdits,
   applyTreeFileCheckout,
+  findOutsideDeletions,
   findUntrackedDiskEdits,
   plannedTreeFileChanges,
   loadState,
+  pruneStalePins,
   readTextFile,
   rebuildStackFromHistory,
   resolveToolPath,
@@ -63,6 +65,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
     if (sessionManager) {
       rebuildStackFromHistory(state, sessionManager)
     }
+    pruneStalePins(state)
   }
 
   pi.on('session_start', async (_event, ctx) => {
@@ -80,12 +83,35 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
 
     if (sameSession) {
       rebuildStackFromHistory(state, ctx.sessionManager)
+      pruneStalePins(state)
     } else {
       reloadForSession(sessionId, ctx.sessionManager)
     }
 
     if (sameSession && pending.size === 0) {
-      const dirty = findUntrackedDiskEdits(previousStack, state.stack)
+      const deletionPaths = findOutsideDeletions(previousStack, state.stack, state.pins)
+      let allowOutsideDeletions = false
+      if (deletionPaths.length > 0) {
+        const preview = deletionPaths
+          .slice(0, 8)
+          .map((absPath) => path.relative(ctx.cwd, absPath) || absPath)
+        const extra = deletionPaths.length > 8 ? `\n...and ${deletionPaths.length - 8} more` : ''
+        const recreate = await ctx.ui.confirm(
+          'Files deleted outside pi',
+          `These captured files were deleted outside pi (shell/editor). Recreate them for this jump?\n${preview.join('\n')}${extra}\n\nAnswer No to leave them deleted; pi will not ask again until they change.`
+        )
+        if (recreate) {
+          allowOutsideDeletions = true
+        } else {
+          const pins = state.pins ?? []
+          state.pins = [...pins, ...deletionPaths.filter((absPath) => !pins.includes(absPath))]
+          ctx.ui.notify(
+            `Left ${deletionPaths.length} file${deletionPaths.length === 1 ? '' : 's'} deleted. pi will not ask about ${deletionPaths.length === 1 ? 'it' : 'them'} again until ${deletionPaths.length === 1 ? 'it' : 'they'} change.\n${preview.join('\n')}${extra}`,
+            'info'
+          )
+        }
+      }
+      const dirty = findUntrackedDiskEdits(previousStack, state.stack, state.pins)
       let skipUntracked = true
       if (dirty.length > 0) {
         const preview = dirty
@@ -111,11 +137,18 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
           )
         }
       }
-      const planned = plannedTreeFileChanges(previousStack, state.stack, { skipUntracked })
+      const planned = plannedTreeFileChanges(previousStack, state.stack, {
+        skipUntracked,
+        pins: state.pins,
+        allowOutsideDeletions
+      })
       if (planned.length > 0) {
         const preview = planned.slice(0, 8).map((action) => {
           const label = path.relative(ctx.cwd, action.absPath) || action.absPath
-          return action.kind === 'delete' ? `${label} (delete)` : label
+          if (action.kind === 'delete') {
+            return `${label} (delete)`
+          }
+          return readTextFile(action.absPath) === undefined ? `${label} (recreate)` : label
         })
         const extra = planned.length > 8 ? `\n...and ${planned.length - 8} more` : ''
         const restoreFiles = await ctx.ui.confirm(
@@ -130,7 +163,11 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
           return
         }
       }
-      const restored = applyTreeFileCheckout(previousStack, state.stack, ctx.cwd, { skipUntracked })
+      const restored = applyTreeFileCheckout(previousStack, state.stack, ctx.cwd, {
+        skipUntracked,
+        pins: state.pins,
+        allowOutsideDeletions
+      })
       if (restored.length > 0) {
         const suffix = restored.length > 12 ? `\n...and ${restored.length - 12} more` : ''
         ctx.ui.notify(
