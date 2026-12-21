@@ -410,6 +410,53 @@ function applyRollbackDiskMeta(
   }
 }
 
+function reconcileAlignedPathMetadata(
+  state: SessionUndoState,
+  absPath: string,
+  expected: { exists: boolean; content?: string; encoding?: FileEncoding }
+): void {
+  const planned = expected.exists
+    ? expected.content !== undefined
+      ? { exists: true as const, content: expected.content, encoding: expected.encoding }
+      : undefined
+    : { exists: false as const }
+  if (!planned) {
+    return
+  }
+  const snap = readFileSnapshot(absPath)
+  if (!fileSnapshotMatchesPlanned(snap, planned)) {
+    return
+  }
+  state.diskMeta ??= {}
+  if (snap.kind === 'ok') {
+    if (snap.stat) {
+      state.diskMeta[absPath] = snap.stat
+    }
+    if (state.pins) {
+      state.pins = state.pins.filter((p) => p !== absPath)
+    }
+    if (state.rewindDeleted) {
+      state.rewindDeleted = state.rewindDeleted.filter((p) => p !== absPath)
+    }
+    if (state.adopted) {
+      delete state.adopted[absPath]
+    }
+  } else if (snap.kind === 'missing' && !planned.exists) {
+    delete state.diskMeta[absPath]
+    if (state.adopted) {
+      delete state.adopted[absPath]
+    }
+    if (state.pins) {
+      state.pins = state.pins.filter((p) => p !== absPath)
+    }
+    const rw = state.rewindDeleted ?? []
+    if (!rw.includes(absPath)) {
+      rw.push(absPath)
+    }
+    state.rewindDeleted = rw
+  }
+}
+
 export function restoreOperationFiles(
   cwd: string,
   op: UndoOperation,
@@ -606,37 +653,9 @@ export function undoSelectedOperations(
     ) {
       continue
     }
-    const snap = readFileSnapshot(absPath)
     const des = desiredFileState(prevStack, remaining, absPath)
-    if (des && !('unknown' in des) && fileSnapshotMatchesPlanned(snap, des)) {
-      state.diskMeta ??= {}
-      if (snap.kind === 'ok') {
-        if (snap.stat) {
-          state.diskMeta[absPath] = snap.stat
-        }
-        if (state.pins) {
-          state.pins = state.pins.filter((p) => p !== absPath)
-        }
-        if (state.rewindDeleted) {
-          state.rewindDeleted = state.rewindDeleted.filter((p) => p !== absPath)
-        }
-        if (state.adopted) {
-          delete state.adopted[absPath]
-        }
-      } else if (snap.kind === 'missing' && !des.exists) {
-        delete state.diskMeta[absPath]
-        if (state.adopted) {
-          delete state.adopted[absPath]
-        }
-        if (state.pins) {
-          state.pins = state.pins.filter((p) => p !== absPath)
-        }
-        const rw = state.rewindDeleted ?? []
-        if (!rw.includes(absPath)) {
-          rw.push(absPath)
-        }
-        state.rewindDeleted = rw
-      }
+    if (des && !('unknown' in des)) {
+      reconcileAlignedPathMetadata(state, absPath, des)
     }
   }
   pruneStalePins(state)
@@ -697,6 +716,19 @@ export function undoRecentOperations(
         'restore-prev'
       )
       applyPostRestoreMetadata(state, detail.writtenStats, detail.deletedPaths)
+      for (const file of operation.files) {
+        if (
+          Object.prototype.hasOwnProperty.call(detail.writtenStats, file.absPath) ||
+          detail.deletedPaths.includes(file.absPath)
+        ) {
+          continue
+        }
+        reconcileAlignedPathMetadata(state, file.absPath, {
+          exists: file.previousExists,
+          content: file.previousContent,
+          encoding: file.previousEncoding
+        })
+      }
       undoneIds.push(operation.id)
     }
   } finally {

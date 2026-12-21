@@ -585,7 +585,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
                 continue
               }
               emittedIds.add(id)
-              pathSeq.push(nextById.get(id) ?? entry)
+              pathSeq.push(entry)
             }
             const trailingNext =
               lastSharedInNext >= 0 ? nextOpsOnPath.slice(lastSharedInNext + 1) : []
