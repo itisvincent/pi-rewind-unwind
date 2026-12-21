@@ -1037,16 +1037,17 @@ export function removeOperationsAndSplice(
   removedIds: Set<string>
 ): UndoOperation[] {
   const pendingPrev = new Map<string, FileBaseline>()
-  const pendingTreeBase = new Map<string, FileBaseline>()
+  const pendingTreeBase = new Map<string, FileBaseline | null>()
   const result: UndoOperation[] = []
   for (const operation of stack) {
     if (removedIds.has(operation.id)) {
       for (const file of operation.files) {
         if (!pendingPrev.has(file.absPath)) {
           pendingPrev.set(file.absPath, baselineFromSnapshot(file))
-        }
-        if (!pendingTreeBase.has(file.absPath) && file.treeBaseline) {
-          pendingTreeBase.set(file.absPath, { ...file.treeBaseline })
+          pendingTreeBase.set(
+            file.absPath,
+            file.treeBaseline ? { ...file.treeBaseline } : null
+          )
         }
       }
       continue
@@ -1062,10 +1063,12 @@ export function removeOperationsAndSplice(
       pendingPrev.delete(file.absPath)
       const next: FileSnapshot = { ...file }
       applyBaselineToSnapshot(next, inherited)
-      const inheritedTreeBase = pendingTreeBase.get(file.absPath)
-      if (inheritedTreeBase) {
-        next.treeBaseline = { ...inheritedTreeBase }
-        pendingTreeBase.delete(file.absPath)
+      const tb = pendingTreeBase.get(file.absPath)
+      pendingTreeBase.delete(file.absPath)
+      if (tb) {
+        next.treeBaseline = { ...tb }
+      } else {
+        delete next.treeBaseline
       }
       return next
     })
@@ -1128,12 +1131,63 @@ export function truncateStackFoldingEvicted(
   })
 }
 
+function afterMatchesPrevious(afterFile: FileSnapshot, prevFile: FileSnapshot): boolean {
+  if (afterFile.afterExists === undefined && afterFile.afterContent === undefined) {
+    return false
+  }
+  if (afterFile.afterExists === false) {
+    return prevFile.previousExists === false
+  }
+  return (
+    prevFile.previousExists &&
+    afterFile.afterContent === prevFile.previousContent &&
+    (afterFile.afterEncoding ?? 'utf8') === (prevFile.previousEncoding ?? 'utf8')
+  )
+}
+
+function sliceOpToPath(op: UndoOperation, absPath: string): UndoOperation {
+  return { ...op, files: op.files.filter((f) => f.absPath === absPath) }
+}
+
+/**
+ * Prepend per-path masked un-reverted prefix ops in front of `diskStack`
+ * without retaining trailing descendant ops after the last shared op.
+ */
+export function prependMaskedPrefixForPaths(
+  diskStack: UndoOperation[],
+  prefixByPath: Map<string, UndoOperation[]>
+): UndoOperation[] {
+  if (prefixByPath.size === 0) {
+    return [...diskStack]
+  }
+  const prefixOps: UndoOperation[] = []
+  const byId = new Map<string, UndoOperation>()
+  for (const ops of prefixByPath.values()) {
+    for (const op of ops) {
+      const existing = byId.get(op.id)
+      if (existing) {
+        const seenPaths = new Set(existing.files.map((f) => f.absPath))
+        const extra = op.files.filter((f) => !seenPaths.has(f.absPath))
+        if (extra.length > 0) {
+          existing.files = [...existing.files, ...extra]
+        }
+      } else {
+        const cloned: UndoOperation = { ...op, files: [...op.files] }
+        byId.set(op.id, cloned)
+        prefixOps.push(cloned)
+      }
+    }
+  }
+  return [...prefixOps, ...diskStack]
+}
+
 /**
  * Surgically update `prevDiskStack` after undoing `undoneIds` on `targetPaths`:
- * - For paths where `prevDiskStack` contains an undone op, remove & splice `undoneIds`
- *   so earlier un-reverted ops (e.g., from a declined prior branch) remain intact.
- * - For paths where `prevDiskStack` held a disjoint branch without any undone op,
- *   replace entries with `remainingStack` via `mergeDiskStackForPaths`.
+ * - Only splice `undoneIds` out of `prevOps` when NO foreign op follows `firstUndoneIdx`
+ *   AND (when `remOps` is empty) the surviving prefix's last `after*` matches what was restored.
+ * - If foreign ops follow `firstUndoneIdx` (overwritten by the undo), drop `prevOps.slice(firstUndoneIdx)`
+ *   and combine deduplicated surviving prefix ops with `remOps` (keeping `remOps`'s version for shared IDs).
+ * - If `firstUndoneIdx < 0`, replace the path's entries with `remOps`.
  */
 export function updateDiskStackAfterUndo(
   prevDiskStack: UndoOperation[],
@@ -1141,31 +1195,95 @@ export function updateDiskStackAfterUndo(
   undoneIds: Set<string>,
   targetPaths: Set<string>
 ): UndoOperation[] {
-  const splicePaths = new Set<string>()
-  for (const op of prevDiskStack) {
-    if (!undoneIds.has(op.id)) {
-      continue
+  if (targetPaths.size === 0) {
+    return [...prevDiskStack]
+  }
+  const remainingIds = new Set(remainingStack.map((op) => op.id))
+  const remainingById = new Map<string, UndoOperation>()
+  for (const op of remainingStack) {
+    remainingById.set(op.id, op)
+  }
+
+  const snapByOpIdAndPath = new Map<string, Map<string, FileSnapshot>>()
+  const recordSnap = (opId: string, snap: FileSnapshot) => {
+    let map = snapByOpIdAndPath.get(opId)
+    if (!map) {
+      map = new Map<string, FileSnapshot>()
+      snapByOpIdAndPath.set(opId, map)
     }
-    for (const file of op.files) {
-      if (targetPaths.has(file.absPath)) {
-        splicePaths.add(file.absPath)
+    map.set(snap.absPath, snap)
+  }
+
+  for (const absPath of targetPaths) {
+    const prevOps = operationsTouchingPath(prevDiskStack, absPath)
+    const remOps = operationsTouchingPath(remainingStack, absPath)
+    const firstUndoneIdx = prevOps.findIndex((op) => undoneIds.has(op.id))
+
+    let pathResult: UndoOperation[]
+    if (firstUndoneIdx < 0) {
+      pathResult = remOps.map((op) => sliceOpToPath(op, absPath))
+    } else {
+      const prefix = prevOps.slice(0, firstUndoneIdx)
+      const firstUndoneFile = prevOps[firstUndoneIdx]!.files.find((f) => f.absPath === absPath)!
+      const prefixCompatible =
+        prefix.length === 0 ||
+        afterMatchesPrevious(
+          prefix[prefix.length - 1]!.files.find((f) => f.absPath === absPath)!,
+          firstUndoneFile
+        )
+      const hasForeignAfter = prevOps
+        .slice(firstUndoneIdx + 1)
+        .some((op) => !undoneIds.has(op.id) && !remainingIds.has(op.id))
+
+      if (!hasForeignAfter && (remOps.length > 0 || prefixCompatible)) {
+        const slicedPrev = prevOps.map((op) => sliceOpToPath(op, absPath))
+        pathResult = removeOperationsAndSplice(slicedPrev, undoneIds)
+      } else if (remOps.length === 0) {
+        pathResult = prefixCompatible ? prefix.map((op) => sliceOpToPath(op, absPath)) : []
+      } else {
+        const remOpIds = new Set(remOps.map((op) => op.id))
+        const keptPrefix = prefix
+          .filter((op) => !remOpIds.has(op.id))
+          .map((op) => sliceOpToPath(op, absPath))
+        pathResult = [...keptPrefix, ...remOps.map((op) => sliceOpToPath(op, absPath))]
+      }
+    }
+
+    for (const op of pathResult) {
+      const file = op.files.find((f) => f.absPath === absPath)
+      if (file) {
+        recordSnap(op.id, file)
       }
     }
   }
-  const replacePaths = new Set<string>()
-  for (const absPath of targetPaths) {
-    if (!splicePaths.has(absPath)) {
-      replacePaths.add(absPath)
+
+  const strippedBase = mergeDiskStackForPaths(prevDiskStack, [], targetPaths)
+  const mergedTargetOps: UndoOperation[] = []
+  const emittedPairs = new Set<string>()
+  const emitFromList = (list: UndoOperation[]) => {
+    for (const op of list) {
+      const byPath = snapByOpIdAndPath.get(op.id)
+      if (!byPath) {
+        continue
+      }
+      const files: FileSnapshot[] = []
+      for (const [absPath, snap] of byPath.entries()) {
+        const key = `${op.id}\0${absPath}`
+        if (emittedPairs.has(key)) {
+          continue
+        }
+        emittedPairs.add(key)
+        files.push(snap)
+      }
+      if (files.length > 0) {
+        const metaOp = remainingById.get(op.id) ?? op
+        mergedTargetOps.push({ ...metaOp, files })
+      }
     }
   }
-  let next =
-    splicePaths.size > 0
-      ? removeOperationsAndSplice(prevDiskStack, undoneIds)
-      : [...prevDiskStack]
-  if (replacePaths.size > 0) {
-    next = mergeDiskStackForPaths(next, remainingStack, replacePaths)
-  }
-  return next
+  emitFromList(prevDiskStack)
+  emitFromList(remainingStack)
+  return [...strippedBase, ...mergedTargetOps]
 }
 
 /**

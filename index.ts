@@ -16,6 +16,7 @@ import {
   loadState,
   mergeDiskStackForPaths,
   plannedTreeFileChanges,
+  prependMaskedPrefixForPaths,
   pruneStaleAdoptions,
   pruneStalePins,
   readFileSnapshot,
@@ -191,6 +192,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
       ctx.sessionManager.getSessionId() !== sessionId
 
     const branchIds = getBranchEntryIds(ctx.sessionManager)
+    const previousStack = [...state.stack]
     const previousDiskStack = [...(state.diskStack ?? state.stack)]
     const nextStack = computeStackFromHistory(state, ctx.sessionManager)
     let localPins = (state.pins ?? []).filter(
@@ -382,25 +384,28 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
           ) {
             continue
           }
-          // Stat-only same-byte dirty file where user explicitly consented to overwrite:
-          // refresh diskMeta so subsequent /tree and /undo do not loop endlessly.
+          // User explicitly consented to overwrite and disk already matches desired target state:
+          // align diskStack/diskMeta/rewindDeleted so subsequent jumps do not loop infinitely.
           const snap = readFileSnapshot(absPath)
-          const exp = expectedCurrentDiskState(previousDiskStack, nextStack, absPath, {
-            rewindDeleted: localRewindDeleted,
-            useTreeBaseline: true
-          })
           const des = desiredFileState(previousDiskStack, nextStack, absPath, {
             useTreeBaseline: true
           })
-          if (
-            snap.kind === 'ok' &&
-            snap.stat &&
-            exp &&
-            fileSnapshotMatchesPlanned(snap, exp) &&
-            des &&
-            fileSnapshotMatchesPlanned(snap, des)
-          ) {
-            state.diskMeta[absPath] = snap.stat
+          if (des && !('unknown' in des) && fileSnapshotMatchesPlanned(snap, des)) {
+            if (snap.kind === 'ok') {
+              if (snap.stat) {
+                state.diskMeta[absPath] = snap.stat
+              }
+              state.pins = state.pins.filter((p) => p !== absPath)
+              state.rewindDeleted = state.rewindDeleted.filter((p) => p !== absPath)
+              delete state.adopted[absPath]
+            } else if (snap.kind === 'missing' && !des.exists) {
+              delete state.diskMeta[absPath]
+              delete state.adopted[absPath]
+              state.pins = state.pins.filter((p) => p !== absPath)
+              if (!state.rewindDeleted.includes(absPath)) {
+                state.rewindDeleted.push(absPath)
+              }
+            }
           } else {
             unalignedPaths.add(absPath)
           }
@@ -417,16 +422,32 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
           unalignedPaths.add(absPath)
         }
       }
-      // Preserve earlier un-reverted ops ONLY when previousDiskStack shares a later op on absPath
-      // with nextStack AND an earlier op not in nextOpIds precedes that shared op on absPath
-      // (e.g., declined jump -> new capture -> same-branch jump). Never retain disjoint branches
-      // or descendant ops that come after the shared ancestor op.
+      // Preserve ONLY non-undone unshared prefix ops when previousDiskStack shares a later op
+      // on absPath with nextStack (e.g., declined jump -> new capture -> same-branch jump).
+      // Prepend strictly those prefix ops before nextStack's ops for absPath so selectively-undone
+      // predecessors and trailing descendant ops after lastSharedIdx are never retained.
+      const branchUndoneIds = new Set<string>()
+      for (const record of state.history) {
+        if (record.type !== 'undo') {
+          continue
+        }
+        const onBranch =
+          record.entryId !== undefined ? branchIds.has(record.entryId) : branchIds.size === 0
+        if (!onBranch) {
+          continue
+        }
+        for (const id of record.operationIds) {
+          branchUndoneIds.add(id)
+        }
+      }
       const nextOpIds = new Set(nextStack.map((op) => op.id))
       const nextPaths = new Set(nextStack.flatMap((op) => op.files.map((f) => f.absPath)))
+      const maskedPrefixByPath = new Map<string, UndoOperation[]>()
       for (const absPath of nextPaths) {
         if (
           Object.prototype.hasOwnProperty.call(detail.writtenStats, absPath) ||
-          detail.deletedPaths.includes(absPath)
+          detail.deletedPaths.includes(absPath) ||
+          unalignedPaths.has(absPath)
         ) {
           continue
         }
@@ -440,14 +461,24 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
             break
           }
         }
-        if (lastSharedIdx > 0 && prevOpsOnPath.slice(0, lastSharedIdx).some((op) => !nextOpIds.has(op.id))) {
-          unalignedPaths.add(absPath)
+        if (lastSharedIdx > 0) {
+          const prefixOps = prevOpsOnPath
+            .slice(0, lastSharedIdx)
+            .filter((op) => !nextOpIds.has(op.id) && !branchUndoneIds.has(op.id))
+            .map((op) => ({ ...op, files: op.files.filter((f) => f.absPath === absPath) }))
+          if (prefixOps.length > 0) {
+            maskedPrefixByPath.set(absPath, prefixOps)
+          }
         }
       }
-      state.diskStack =
+      const mergedDiskStack =
         unalignedPaths.size > 0
           ? mergeDiskStackForPaths(nextStack, previousDiskStack, unalignedPaths)
           : [...nextStack]
+      state.diskStack =
+        maskedPrefixByPath.size > 0
+          ? prependMaskedPrefixForPaths(mergedDiskStack, maskedPrefixByPath)
+          : mergedDiskStack
 
       if (detail.restored.length > 0) {
         const suffix = detail.restored.length > 12 ? `\n...and ${detail.restored.length - 12} more` : ''
@@ -474,7 +505,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
           delete state.diskMeta[absPath]
         }
         if (err.rolledBack) {
-          state.stack = previousDiskStack
+          state.stack = previousStack
           state.diskStack = previousDiskStack
         } else {
           state.pins ??= []
