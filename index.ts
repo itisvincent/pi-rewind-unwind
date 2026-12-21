@@ -1,32 +1,41 @@
 /// <reference path="./ambient-modules.d.ts" />
 import * as path from 'node:path'
 import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
-import { normalizeTimestampMs } from '@firstpick/pi-utils'
 import { isToolCallEventType } from '@earendil-works/pi-coding-agent'
+import { normalizeTimestampMs } from '@firstpick/pi-utils'
 import {
-  adoptUntrackedDiskEdits,
-  applyTreeFileCheckout,
+  applyTreeFileCheckoutDetailed,
+  computeStackFromHistory,
   findOutsideDeletions,
   findUntrackedDiskEdits,
-  plannedTreeFileChanges,
+  getBranchEntryIds,
+  isAdoptedDiskEdit,
   loadState,
+  plannedTreeFileChanges,
+  pruneStaleAdoptions,
   pruneStalePins,
-  readTextFile,
+  pruneStaleRewindDeleted,
+  readFileSnapshot,
   rebuildStackFromHistory,
   resolveToolPath,
   saveState,
+  TreeCheckoutError,
+  type AdoptedFileState,
+  type FileEncoding,
   type SessionEntryLike,
   type SessionUndoState,
   type UndoOperation
 } from './reverse-last-state.ts'
 import {
   captureTurnLeafId,
-  currentSessionLeafId,
   ensureLegacyHistory,
+  previewUndoConflicts,
   recordCapturedOperation,
   snapshotChangedFiles,
   undoRecentOperations,
-  undoSelectedOperations
+  undoSelectedOperations,
+  undoTurnLeafId,
+  type UndoOperationOptions
 } from './reverse-last-capture.ts'
 import { registerReverseLastCommands } from './reverse-last-commands.ts'
 
@@ -47,151 +56,391 @@ function reverseOperations(operations: UndoOperation[]): UndoOperation[] {
   return reversed
 }
 
+function parseEntryTimestampMs(entry: SessionEntryLike): number | null {
+  const msgTs = entry.message?.timestamp
+  if (typeof msgTs === 'number' && Number.isFinite(msgTs)) {
+    return normalizeTimestampMs(msgTs)
+  }
+
+  const rawTs = entry.timestamp
+  if (typeof rawTs === 'number' && Number.isFinite(rawTs)) {
+    return normalizeTimestampMs(rawTs)
+  }
+  if (typeof rawTs === 'string') {
+    const trimmed = rawTs.trim()
+    if (!trimmed) {
+      return null
+    }
+    if (/^\d+$/.test(trimmed)) {
+      const numeric = Number(trimmed)
+      return Number.isFinite(numeric) ? normalizeTimestampMs(numeric) : null
+    }
+    const parsed = Date.parse(trimmed)
+    return Number.isFinite(parsed) ? parsed : null
+  }
+  return null
+}
+
+function adoptPathsIntoMap(adopted: Record<string, AdoptedFileState>, absPaths: string[]): void {
+  for (const absPath of absPaths) {
+    const snap = readFileSnapshot(absPath)
+    if (snap.kind === 'unreadable') {
+      continue
+    }
+    if (snap.kind === 'missing') {
+      adopted[absPath] = { exists: false }
+    } else {
+      adopted[absPath] = {
+        exists: true,
+        content: snap.content,
+        encoding: snap.encoding,
+        stat: snap.stat
+      }
+    }
+  }
+}
+
 export default function reverseLastExtension(pi: ExtensionAPI) {
   const pending = new Map<string, UndoOperation>()
+  const pendingMeta = new Map<string, { sessionId: string; order: number }>()
+  const extensionEntryIds = new Set<string>()
 
+  let nextPendingOrder = 0
   let activeSessionId = ''
   let turnLeafId: string | undefined
+  let sessionGeneration = 0
   let state: SessionUndoState = { stack: [], history: [] }
+
+  const appendTrackedEntry = (
+    sessionManager: { getLeafId(): string | null },
+    data: unknown
+  ) => {
+    const before = sessionManager.getLeafId()
+    pi.appendEntry(EXTENSION_ID, data)
+    const after = sessionManager.getLeafId()
+    if (after && after !== before) {
+      extensionEntryIds.add(after)
+    }
+  }
 
   const reloadForSession = (
     sessionId: string,
-    sessionManager?: { getBranch?: () => SessionEntryLike[]; getEntries(): SessionEntryLike[] }
+    sessionManager?: {
+      getBranch?: () => SessionEntryLike[]
+      getEntries(): SessionEntryLike[]
+      getLeafId?: () => string | null
+    }
   ) => {
+    sessionGeneration += 1
     activeSessionId = sessionId
     pending.clear()
+    pendingMeta.clear()
     turnLeafId = undefined
+    extensionEntryIds.clear()
     state = loadState(sessionId)
+    ensureLegacyHistory(state)
+    if (state.diskStack === undefined) {
+      state.diskStack = [...state.stack]
+    }
     if (sessionManager) {
       rebuildStackFromHistory(state, sessionManager)
     }
     pruneStalePins(state)
+    pruneStaleRewindDeleted(state)
+    pruneStaleAdoptions(state)
   }
 
   pi.on('session_start', async (_event, ctx) => {
     reloadForSession(ctx.sessionManager.getSessionId(), ctx.sessionManager)
   })
 
-  pi.on('turn_end', async () => {
+  pi.on('turn_end', async (_event, ctx) => {
     turnLeafId = undefined
+    if (pending.size > 0) {
+      const count = pending.size
+      pending.clear()
+      pendingMeta.clear()
+      sessionGeneration += 1
+      ctx?.ui?.notify?.(
+        `Cleared ${count} orphaned pending file capture${count === 1 ? '' : 's'} at turn end so /undo and /tree remain available.`,
+        'warning'
+      )
+    }
   })
 
   pi.on('session_tree', async (event, ctx) => {
+    turnLeafId = undefined
     const sessionId = ctx.sessionManager.getSessionId()
     const sameSession = Boolean(activeSessionId) && sessionId === activeSessionId
-    const previousStack = sameSession ? [...state.stack] : []
 
-    if (sameSession) {
-      rebuildStackFromHistory(state, ctx.sessionManager)
-      pruneStalePins(state)
-    } else {
+    if (!sameSession) {
       reloadForSession(sessionId, ctx.sessionManager)
+      if (activeSessionId) {
+        saveState(activeSessionId, state, getBranchEntryIds(ctx.sessionManager))
+      }
+      return
     }
 
-    if (sameSession && pending.size === 0) {
-      const deletionPaths = findOutsideDeletions(previousStack, state.stack, state.pins)
-      let allowOutsideDeletions = false
-      if (deletionPaths.length > 0) {
-        const preview = deletionPaths
-          .slice(0, 8)
-          .map((absPath) => path.relative(ctx.cwd, absPath) || absPath)
-        const extra = deletionPaths.length > 8 ? `\n...and ${deletionPaths.length - 8} more` : ''
-        const recreate = await ctx.ui.confirm(
-          'Files deleted outside pi',
-          `These captured files were deleted outside pi (shell/editor). Recreate them for this jump?\n${preview.join('\n')}${extra}\n\nAnswer No to leave them deleted; pi will not ask again until they change.`
-        )
-        if (recreate) {
-          allowOutsideDeletions = true
-        } else {
-          const pins = state.pins ?? []
-          state.pins = [...pins, ...deletionPaths.filter((absPath) => !pins.includes(absPath))]
-          ctx.ui.notify(
-            `Left ${deletionPaths.length} file${deletionPaths.length === 1 ? '' : 's'} deleted. pi will not ask about ${deletionPaths.length === 1 ? 'it' : 'them'} again until ${deletionPaths.length === 1 ? 'it' : 'they'} change.\n${preview.join('\n')}${extra}`,
-            'info'
-          )
+    const myGen = ++sessionGeneration
+    const isStale = () =>
+      myGen !== sessionGeneration ||
+      activeSessionId !== sessionId ||
+      ctx.sessionManager.getSessionId() !== sessionId
+
+    const branchIds = getBranchEntryIds(ctx.sessionManager)
+    const previousDiskStack = [...(state.diskStack ?? state.stack)]
+    const nextStack = computeStackFromHistory(state, ctx.sessionManager)
+    let localPins = (state.pins ?? []).filter(
+      (absPath) => readFileSnapshot(absPath).kind === 'missing'
+    )
+    let localRewindDeleted = (state.rewindDeleted ?? []).filter(
+      (absPath) => readFileSnapshot(absPath).kind === 'missing'
+    )
+    const localAdopted: Record<string, AdoptedFileState> = {}
+    if (state.adopted) {
+      for (const [absPath, entry] of Object.entries(state.adopted)) {
+        if (isAdoptedDiskEdit(state.adopted, absPath)) {
+          localAdopted[absPath] = { ...entry }
         }
       }
-      const dirty = findUntrackedDiskEdits(previousStack, state.stack, state.pins)
-      let skipUntracked = true
-      if (dirty.length > 0) {
-        const preview = dirty
-          .slice(0, 8)
-          .map((absPath) => path.relative(ctx.cwd, absPath) || absPath)
-        const extra = dirty.length > 8 ? `\n...and ${dirty.length - 8} more` : ''
-        const overwrite = await ctx.ui.confirm(
-          'Untracked file edits',
-          `These files changed outside captured write/edit snapshots. Overwrite them for /tree?\n${preview.join('\n')}${extra}`
-        )
-        skipUntracked = !overwrite
-        if (skipUntracked) {
-          adoptUntrackedDiskEdits(state.stack, dirty)
-          adoptUntrackedDiskEdits(
-            state.history.flatMap((record) =>
-              record.type === 'capture' ? [record.operation] : []
-            ),
-            dirty
-          )
-          ctx.ui.notify(
-            `Kept current files and updated snapshots for ${dirty.length} file${dirty.length === 1 ? '' : 's'}. /tree will not ask about them again unless they change.\n${preview.join('\n')}${extra}`,
-            'info'
-          )
-        }
-      }
-      const planned = plannedTreeFileChanges(previousStack, state.stack, {
-        skipUntracked,
-        pins: state.pins,
-        allowOutsideDeletions
-      })
-      if (planned.length > 0) {
-        const preview = planned.slice(0, 8).map((action) => {
-          const label = path.relative(ctx.cwd, action.absPath) || action.absPath
-          if (action.kind === 'delete') {
-            return `${label} (delete)`
-          }
-          return readTextFile(action.absPath) === undefined ? `${label} (recreate)` : label
-        })
-        const extra = planned.length > 8 ? `\n...and ${planned.length - 8} more` : ''
-        const restoreFiles = await ctx.ui.confirm(
-          'Restore files?',
-          `Restore captured files to this /tree node, or keep the current files and only move the conversation?\n${preview.join('\n')}${extra}`
-        )
-        if (!restoreFiles) {
-          ctx.ui.notify('Jumped in the conversation only. Files were left unchanged.', 'info')
-          if (activeSessionId) {
-            saveState(activeSessionId, state)
-          }
-          return
-        }
-      }
-      const restored = applyTreeFileCheckout(previousStack, state.stack, ctx.cwd, {
-        skipUntracked,
-        pins: state.pins,
-        allowOutsideDeletions
-      })
-      if (restored.length > 0) {
-        const suffix = restored.length > 12 ? `\n...and ${restored.length - 12} more` : ''
-        ctx.ui.notify(
-          `Restored ${restored.length} file${restored.length === 1 ? '' : 's'} for /tree.\n${restored.slice(0, 12).join('\n')}${suffix}`,
-          'info'
-        )
-        pi.appendEntry(EXTENSION_ID, {
-          type: 'tree-restore',
-          at: Date.now(),
-          oldLeafId: event.oldLeafId,
-          newLeafId: event.newLeafId,
-          count: restored.length,
-          files: restored
-        })
-      }
-    } else if (sameSession && pending.size > 0) {
+    }
+
+    const commitConversationOnly = () => {
+      state.stack = nextStack
+      state.pins = localPins
+      state.rewindDeleted = localRewindDeleted
+      state.adopted = localAdopted
+      state.diskStack ??= previousDiskStack
+    }
+
+    if (pending.size > 0) {
+      commitConversationOnly()
       ctx.ui.notify(
         'Skipped file restore on /tree because a file change is still being captured',
         'warning'
       )
+      if (activeSessionId) {
+        saveState(activeSessionId, state, branchIds)
+      }
+      return
     }
 
-    if (activeSessionId) {
-      saveState(activeSessionId, state)
+    const deletionPaths = findOutsideDeletions(previousDiskStack, nextStack, localPins, {
+      rewindDeleted: localRewindDeleted,
+      baselines: state.baselines
+    })
+    let allowOutsideDeletions = false
+    if (deletionPaths.length > 0) {
+      const preview = deletionPaths
+        .slice(0, 8)
+        .map((absPath) => path.relative(ctx.cwd, absPath) || absPath)
+      const extra = deletionPaths.length > 8 ? `\n...and ${deletionPaths.length - 8} more` : ''
+      const recreate = await ctx.ui.confirm(
+        'Files deleted outside pi',
+        `These captured files were deleted outside pi (shell/editor). Recreate them for this jump?\n${preview.join('\n')}${extra}\n\nAnswer No to leave them deleted; pi will not ask again until they change.`
+      )
+      if (isStale()) {
+        ctx.ui.notify(
+          'Skipped /tree file restore because the session or tree target changed while waiting for confirmation',
+          'warning'
+        )
+        return
+      }
+      if (pending.size > 0) {
+        commitConversationOnly()
+        ctx.ui.notify(
+          'Skipped file restore on /tree because a file change started while waiting for confirmation',
+          'warning'
+        )
+        saveState(activeSessionId, state, branchIds)
+        return
+      }
+      if (recreate) {
+        allowOutsideDeletions = true
+      } else {
+        localPins = [
+          ...localPins,
+          ...deletionPaths.filter((absPath) => !localPins.includes(absPath))
+        ]
+        ctx.ui.notify(
+          `Left ${deletionPaths.length} file${deletionPaths.length === 1 ? '' : 's'} deleted. pi will not ask about ${deletionPaths.length === 1 ? 'it' : 'them'} again until ${deletionPaths.length === 1 ? 'it' : 'they'} change.\n${preview.join('\n')}${extra}`,
+          'info'
+        )
+      }
+    }
+
+    const dirty = findUntrackedDiskEdits(previousDiskStack, nextStack, localPins, {
+      rewindDeleted: localRewindDeleted,
+      baselines: state.baselines,
+      adopted: localAdopted,
+      diskMeta: state.diskMeta
+    })
+    let skipUntracked = true
+    if (dirty.length > 0) {
+      const preview = dirty
+        .slice(0, 8)
+        .map((absPath) => path.relative(ctx.cwd, absPath) || absPath)
+      const extra = dirty.length > 8 ? `\n...and ${dirty.length - 8} more` : ''
+      const overwrite = await ctx.ui.confirm(
+        'Untracked file edits',
+        `These files changed outside captured write/edit snapshots. Overwrite them for /tree?\n${preview.join('\n')}${extra}`
+      )
+      if (isStale()) {
+        ctx.ui.notify(
+          'Skipped /tree file restore because the session or tree target changed while waiting for confirmation',
+          'warning'
+        )
+        return
+      }
+      if (pending.size > 0) {
+        commitConversationOnly()
+        ctx.ui.notify(
+          'Skipped file restore on /tree because a file change started while waiting for confirmation',
+          'warning'
+        )
+        saveState(activeSessionId, state, branchIds)
+        return
+      }
+      skipUntracked = !overwrite
+      if (skipUntracked) {
+        adoptPathsIntoMap(localAdopted, dirty)
+        ctx.ui.notify(
+          `Kept current files and updated baseline for ${dirty.length} file${dirty.length === 1 ? '' : 's'}. /tree will not ask about them again unless they change.\n${preview.join('\n')}${extra}`,
+          'info'
+        )
+      }
+    }
+
+    const planned = plannedTreeFileChanges(previousDiskStack, nextStack, {
+      skipUntracked,
+      pins: localPins,
+      allowOutsideDeletions,
+      rewindDeleted: localRewindDeleted,
+      baselines: state.baselines,
+      adopted: localAdopted,
+      diskMeta: state.diskMeta
+    })
+    if (planned.length > 0) {
+      const preview = planned.slice(0, 8).map((action) => {
+        const label = path.relative(ctx.cwd, action.absPath) || action.absPath
+        if (action.kind === 'delete') {
+          return `${label} (delete)`
+        }
+        return readFileSnapshot(action.absPath).kind === 'missing' ? `${label} (recreate)` : label
+      })
+      const extra = planned.length > 8 ? `\n...and ${planned.length - 8} more` : ''
+      const restoreFiles = await ctx.ui.confirm(
+        'Restore files?',
+        `Restore captured files to this /tree node, or keep the current files and only move the conversation?\n${preview.join('\n')}${extra}`
+      )
+      if (isStale()) {
+        ctx.ui.notify(
+          'Skipped /tree file restore because the session or tree target changed while waiting for confirmation',
+          'warning'
+        )
+        return
+      }
+      if (pending.size > 0) {
+        commitConversationOnly()
+        ctx.ui.notify(
+          'Skipped file restore on /tree because a file change started while waiting for confirmation',
+          'warning'
+        )
+        saveState(activeSessionId, state, branchIds)
+        return
+      }
+      if (!restoreFiles) {
+        commitConversationOnly()
+        ctx.ui.notify('Jumped in the conversation only. Files were left unchanged.', 'info')
+        if (activeSessionId) {
+          saveState(activeSessionId, state, branchIds)
+        }
+        return
+      }
+    }
+
+    state.pins = localPins
+    state.rewindDeleted = localRewindDeleted
+    state.adopted = localAdopted
+
+    try {
+      const detail = applyTreeFileCheckoutDetailed(previousDiskStack, nextStack, ctx.cwd, {
+        skipUntracked,
+        pins: localPins,
+        allowOutsideDeletions,
+        rewindDeleted: localRewindDeleted,
+        baselines: state.baselines,
+        adopted: localAdopted,
+        diskMeta: state.diskMeta
+      })
+
+      state.diskMeta ??= {}
+      for (const [absPath, stat] of Object.entries(detail.writtenStats)) {
+        state.diskMeta[absPath] = stat
+        state.pins = state.pins.filter((p) => p !== absPath)
+        state.rewindDeleted = state.rewindDeleted.filter((p) => p !== absPath)
+        delete state.adopted[absPath]
+      }
+      for (const absPath of detail.deletedPaths) {
+        delete state.diskMeta[absPath]
+        delete state.adopted[absPath]
+        if (!state.rewindDeleted.includes(absPath)) {
+          state.rewindDeleted.push(absPath)
+        }
+      }
+
+      state.stack = nextStack
+      const unalignedPaths = new Set<string>()
+      const candidateUnaligned = [
+        ...(!skipUntracked ? dirty : []),
+        ...(!allowOutsideDeletions ? deletionPaths : []),
+        ...localPins
+      ]
+      for (const absPath of candidateUnaligned) {
+        if (
+          !Object.prototype.hasOwnProperty.call(detail.writtenStats, absPath) &&
+          !detail.deletedPaths.includes(absPath)
+        ) {
+          unalignedPaths.add(absPath)
+        }
+      }
+      if (unalignedPaths.size > 0) {
+        const nextIds = new Set(nextStack.map((op) => op.id))
+        const retained = previousDiskStack.filter(
+          (op) => !nextIds.has(op.id) && op.files.some((f) => unalignedPaths.has(f.absPath))
+        )
+        state.diskStack = [...retained, ...nextStack]
+      } else {
+        state.diskStack = [...nextStack]
+      }
+
+      if (detail.restored.length > 0) {
+        const suffix = detail.restored.length > 12 ? `\n...and ${detail.restored.length - 12} more` : ''
+        ctx.ui.notify(
+          `Restored ${detail.restored.length} file${detail.restored.length === 1 ? '' : 's'} for /tree.\n${detail.restored.slice(0, 12).join('\n')}${suffix}`,
+          'info'
+        )
+        appendTrackedEntry(ctx.sessionManager, {
+          type: 'tree-restore',
+          at: Date.now(),
+          oldLeafId: event.oldLeafId,
+          newLeafId: event.newLeafId,
+          count: detail.restored.length,
+          files: detail.restored
+        })
+      }
+    } catch (err) {
+      if (err instanceof TreeCheckoutError && err.rolledBack) {
+        state.stack = previousDiskStack
+        state.diskStack = previousDiskStack
+      } else {
+        state.diskStack = previousDiskStack
+      }
+      throw err
+    } finally {
+      if (activeSessionId && !isStale()) {
+        saveState(activeSessionId, state, branchIds)
+      }
     }
   })
 
@@ -204,47 +453,39 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
 
   pi.on('tool_call', async (event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId()
-    if (!activeSessionId) {
-      reloadForSession(sessionId, ctx.sessionManager)
-    }
-    if (sessionId !== activeSessionId) {
+    if (!activeSessionId || sessionId !== activeSessionId) {
       reloadForSession(sessionId, ctx.sessionManager)
     }
 
-    if (isToolCallEventType('write', event)) {
-      const absPath = resolveToolPath(ctx.cwd, String(event.input.path))
-      const before = readTextFile(absPath)
-      pending.set(event.toolCallId, {
-        id: event.toolCallId,
-        toolName: 'write',
-        timestamp: Date.now(),
-        files: [
-          {
-            absPath,
-            previousExists: before !== undefined,
-            previousContent: before
-          }
-        ]
-      })
+    if (!isToolCallEventType('write', event) && !isToolCallEventType('edit', event)) {
       return
     }
 
-    if (isToolCallEventType('edit', event)) {
-      const absPath = resolveToolPath(ctx.cwd, String(event.input.path))
-      const before = readTextFile(absPath)
-      pending.set(event.toolCallId, {
-        id: event.toolCallId,
-        toolName: 'edit',
-        timestamp: Date.now(),
-        files: [
-          {
-            absPath,
-            previousExists: before !== undefined,
-            previousContent: before
-          }
-        ]
-      })
+    sessionGeneration += 1
+    const absPath = resolveToolPath(ctx.cwd, String(event.input.path))
+    const snap = readFileSnapshot(absPath)
+    if (snap.kind === 'unreadable') {
+      ctx.ui.notify(
+        `Could not snapshot ${absPath} before ${event.toolName} (${snap.code ?? 'read error'}); skipping capture.`,
+        'warning'
+      )
+      return
     }
+
+    pending.set(event.toolCallId, {
+      id: event.toolCallId,
+      toolName: event.toolName === 'edit' ? 'edit' : 'write',
+      timestamp: Date.now(),
+      files: [
+        {
+          absPath,
+          previousExists: snap.kind === 'ok',
+          previousContent: snap.kind === 'ok' ? snap.content : undefined,
+          previousEncoding: snap.kind === 'ok' ? snap.encoding : undefined
+        }
+      ]
+    })
+    pendingMeta.set(event.toolCallId, { sessionId, order: ++nextPendingOrder })
   })
 
   pi.on('tool_result', async (event, ctx) => {
@@ -256,18 +497,98 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
     if (!op) {
       return
     }
+    const meta = pendingMeta.get(toolCallId)
+    const sessionId = ctx.sessionManager.getSessionId()
 
-    pending.delete(toolCallId)
-    if (event.isError) {
+    if (meta && meta.sessionId !== sessionId) {
+      pending.delete(toolCallId)
+      pendingMeta.delete(toolCallId)
+      if (sessionId !== activeSessionId) {
+        reloadForSession(sessionId, ctx.sessionManager)
+      }
       return
     }
 
-    const sessionId = ctx.sessionManager.getSessionId()
+    pending.delete(toolCallId)
+    pendingMeta.delete(toolCallId)
+
     if (!activeSessionId || sessionId !== activeSessionId) {
       reloadForSession(sessionId, ctx.sessionManager)
     }
 
-    const changedFiles = snapshotChangedFiles(op.files)
+    const effectiveFiles = op.files.map((file) => {
+      let earliestOrder = meta?.order ?? Number.POSITIVE_INFINITY
+      let earliestState: {
+        previousExists: boolean
+        previousContent?: string
+        previousEncoding?: FileEncoding
+      } = {
+        previousExists: file.previousExists,
+        previousContent: file.previousContent,
+        previousEncoding: file.previousEncoding
+      }
+      for (const [otherId, otherOp] of pending.entries()) {
+        const otherMeta = pendingMeta.get(otherId)
+        if (otherMeta && otherMeta.sessionId !== sessionId) {
+          continue
+        }
+        const otherFile = otherOp.files.find((f) => f.absPath === file.absPath)
+        if (otherFile && otherMeta && otherMeta.order < earliestOrder) {
+          earliestOrder = otherMeta.order
+          earliestState = {
+            previousExists: otherFile.previousExists,
+            previousContent: otherFile.previousContent,
+            previousEncoding: otherFile.previousEncoding
+          }
+        }
+      }
+      return { ...file, ...earliestState }
+    })
+
+    const changedFiles = snapshotChangedFiles(effectiveFiles)
+
+    // Rebase any remaining in-flight tool calls touching the same paths to the current disk state
+    // so concurrent writes produce a coherent snapshot chain (stack[i].prev === stack[i-1].after).
+    for (const file of effectiveFiles) {
+      const changed = changedFiles.find((f) => f.absPath === file.absPath)
+      const currentAfter = changed
+        ? {
+            exists: Boolean(changed.afterExists),
+            content: changed.afterContent,
+            encoding: changed.afterEncoding
+          }
+        : (() => {
+            const snap = readFileSnapshot(file.absPath)
+            if (snap.kind === 'unreadable') {
+              return undefined
+            }
+            return snap.kind === 'ok'
+              ? { exists: true, content: snap.content, encoding: snap.encoding }
+              : { exists: false, content: undefined, encoding: undefined }
+          })()
+      if (!currentAfter) {
+        continue
+      }
+      for (const [otherId, otherOp] of pending.entries()) {
+        const otherMeta = pendingMeta.get(otherId)
+        if (otherMeta && otherMeta.sessionId !== sessionId) {
+          continue
+        }
+        for (const otherFile of otherOp.files) {
+          if (otherFile.absPath !== file.absPath) {
+            continue
+          }
+          otherFile.previousExists = currentAfter.exists
+          otherFile.previousContent = currentAfter.content
+          if (currentAfter.encoding) {
+            otherFile.previousEncoding = currentAfter.encoding
+          } else {
+            delete otherFile.previousEncoding
+          }
+        }
+      }
+    }
+
     if (changedFiles.length === 0) {
       return
     }
@@ -275,6 +596,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
     ensureLegacyHistory(state)
 
     turnLeafId = captureTurnLeafId(ctx.sessionManager, turnLeafId)
+    const branchIds = getBranchEntryIds(ctx.sessionManager)
     const operation = recordCapturedOperation(
       state,
       {
@@ -282,10 +604,11 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
         files: changedFiles,
         timestamp: Date.now()
       },
-      turnLeafId
+      turnLeafId,
+      branchIds
     )
 
-    pi.appendEntry(EXTENSION_ID, {
+    appendTrackedEntry(ctx.sessionManager, {
       type: 'capture',
       at: Date.now(),
       operationId: operation.id,
@@ -293,8 +616,9 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
       count: changedFiles.length,
       files: changedFiles.map((f) => path.relative(ctx.cwd, f.absPath) || f.absPath)
     })
+    sessionGeneration += 1
     if (activeSessionId) {
-      saveState(activeSessionId, state)
+      saveState(activeSessionId, state, branchIds)
     }
   })
 
@@ -303,18 +627,27 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
       getSessionId(): string
       getBranch?: () => SessionEntryLike[]
       getEntries(): SessionEntryLike[]
+      getLeafId?: () => string | null
     }
   }) => {
     const sessionId = ctx.sessionManager.getSessionId()
     if (!activeSessionId || sessionId !== activeSessionId) {
       reloadForSession(sessionId, ctx.sessionManager)
     } else {
+      ensureLegacyHistory(state)
       rebuildStackFromHistory(state, ctx.sessionManager)
+      pruneStalePins(state)
+      pruneStaleRewindDeleted(state)
+      pruneStaleAdoptions(state)
     }
   }
 
-  const appendUndoEntry = (operationIds: string[], files: string[]) => {
-    pi.appendEntry(EXTENSION_ID, {
+  const appendUndoEntry = (
+    sessionManager: { getLeafId(): string | null },
+    operationIds: string[],
+    files: string[]
+  ) => {
+    appendTrackedEntry(sessionManager, {
       type: 'undo',
       at: Date.now(),
       operationIds,
@@ -323,12 +656,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
     })
   }
 
-  const lastUndoOperationIds = (): string[] => {
-    const last = state.history.at(-1)
-    return last?.type === 'undo' ? last.operationIds : []
-  }
-
-  const undoChanges = (
+  const previewUndoRecentConflicts = (
     ctx: {
       cwd: string
       sessionManager: {
@@ -341,47 +669,82 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
     count: number
   ) => {
     ensureCurrentSessionState(ctx)
-    const result = undoRecentOperations(
-      state,
-      ctx.cwd,
-      count,
-      currentSessionLeafId(ctx.sessionManager)
-    )
-    if (result.steps > 0) {
-      appendUndoEntry(lastUndoOperationIds(), result.restored)
+    if (state.stack.length === 0 || count <= 0) {
+      return { pinned: [], outsideDeleted: [], untracked: [] }
     }
-    if (activeSessionId) {
-      saveState(activeSessionId, state)
-    }
-    return result
+    const steps = Math.min(count, state.stack.length)
+    const remaining = state.stack.slice(0, state.stack.length - steps)
+    const opsToUndo = state.stack.slice(state.stack.length - steps)
+    const targetPaths = opsToUndo.flatMap((op) => op.files.map((file) => file.absPath))
+    return previewUndoConflicts(state, remaining, targetPaths)
   }
 
-  const lastUserMessageTimestamp = (ctx: {
-    sessionManager: { getEntries(): SessionEntryLike[]; getBranch?: () => SessionEntryLike[] }
-  }): number | null => {
-    const entries = ctx.sessionManager.getBranch
-      ? ctx.sessionManager.getBranch()
-      : ctx.sessionManager.getEntries()
-    for (let i = entries.length - 1; i >= 0; i--) {
-      const entry = entries[i]
-      if (entry?.type !== 'message') {
-        continue
+  const previewUndoSelectedConflicts = (
+    ctx: {
+      cwd: string
+      sessionManager: {
+        getSessionId(): string
+        getLeafId(): string | null
+        getBranch?: () => SessionEntryLike[]
+        getEntries(): SessionEntryLike[]
       }
-      if (entry?.message?.role !== 'user') {
-        continue
-      }
+    },
+    selectedIds: Set<string>
+  ) => {
+    ensureCurrentSessionState(ctx)
+    const selected = state.stack.filter((op) => selectedIds.has(op.id))
+    if (selected.length === 0) {
+      return { pinned: [], outsideDeleted: [], untracked: [] }
+    }
+    const remaining = state.stack.filter((op) => !selectedIds.has(op.id))
+    const targetPaths = selected.flatMap((op) => op.files.map((file) => file.absPath))
+    return previewUndoConflicts(state, remaining, targetPaths)
+  }
 
-      const ts = entry?.message?.timestamp
-      if (typeof ts === 'number' && Number.isFinite(ts)) {
-        return normalizeTimestampMs(ts)
+  const undoChanges = (
+    ctx: {
+      cwd: string
+      sessionManager: {
+        getSessionId(): string
+        getLeafId(): string | null
+        getBranch?: () => SessionEntryLike[]
+        getEntries(): SessionEntryLike[]
       }
-
-      const parsed = Date.parse(String(entry?.timestamp ?? ''))
-      if (Number.isFinite(parsed)) {
-        return parsed
+    },
+    count: number,
+    options?: UndoOperationOptions
+  ) => {
+    ensureCurrentSessionState(ctx)
+    const branchIds = getBranchEntryIds(ctx.sessionManager)
+    const undoLeafId = undoTurnLeafId(
+      ctx.sessionManager,
+      turnLeafId,
+      extensionEntryIds,
+      EXTENSION_ID
+    )
+    let recordedIds: string[] = []
+    let recordedFiles: string[] = []
+    try {
+      const result = undoRecentOperations(state, ctx.cwd, count, undoLeafId, {
+        ...options,
+        onProgress: (undoneIds, restored) => {
+          recordedIds = undoneIds
+          recordedFiles = restored
+          options?.onProgress?.(undoneIds, restored)
+        }
+      })
+      if (result.steps > 0) {
+        sessionGeneration += 1
+      }
+      return result
+    } finally {
+      if (recordedIds.length > 0) {
+        appendUndoEntry(ctx.sessionManager, recordedIds, recordedFiles)
+      }
+      if (activeSessionId) {
+        saveState(activeSessionId, state, branchIds)
       }
     }
-    return null
   }
 
   const getSelectionCandidates = (ctx: {
@@ -389,6 +752,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
       getEntries(): SessionEntryLike[]
       getSessionId(): string
       getBranch?: () => SessionEntryLike[]
+      getLeafId?: () => string | null
     }
   }) => {
     ensureCurrentSessionState(ctx)
@@ -396,12 +760,40 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
       return [] as UndoOperation[]
     }
 
-    const lastUserTs = lastUserMessageTimestamp(ctx)
-    if (lastUserTs === null) {
+    const entries = ctx.sessionManager.getBranch
+      ? ctx.sessionManager.getBranch()
+      : ctx.sessionManager.getEntries()
+    let lastUserIdx = -1
+    let lastUserTs: number | null = null
+    const entryIndex = new Map<string, number>()
+
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i]
+      if (!entry) {
+        continue
+      }
+      if (typeof entry.id === 'string') {
+        entryIndex.set(entry.id, i)
+      }
+      if (entry.type === 'message' && entry.message?.role === 'user') {
+        lastUserIdx = i
+        lastUserTs = parseEntryTimestampMs(entry)
+      }
+    }
+
+    if (lastUserIdx < 0) {
       return reverseOperations(state.stack)
     }
 
-    const filtered = state.stack.filter((op) => op.timestamp >= lastUserTs)
+    const filtered = state.stack.filter((op) => {
+      if (op.sessionEntryId && entryIndex.has(op.sessionEntryId)) {
+        return entryIndex.get(op.sessionEntryId)! > lastUserIdx
+      }
+      if (lastUserTs !== null) {
+        return normalizeTimestampMs(op.timestamp) >= lastUserTs
+      }
+      return false
+    })
     if (filtered.length === 0) {
       return reverseOperations(state.stack)
     }
@@ -418,27 +810,48 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
         getEntries(): SessionEntryLike[]
       }
     },
-    selectedIds: Set<string>
+    selectedIds: Set<string>,
+    options?: UndoOperationOptions
   ) => {
     ensureCurrentSessionState(ctx)
-    const result = undoSelectedOperations(
-      state,
-      ctx.cwd,
-      selectedIds,
-      currentSessionLeafId(ctx.sessionManager)
+    const branchIds = getBranchEntryIds(ctx.sessionManager)
+    const undoLeafId = undoTurnLeafId(
+      ctx.sessionManager,
+      turnLeafId,
+      extensionEntryIds,
+      EXTENSION_ID
     )
-    if (result.steps > 0) {
-      appendUndoEntry(lastUndoOperationIds(), result.restored)
+    let recordedIds: string[] = []
+    let recordedFiles: string[] = []
+    try {
+      const result = undoSelectedOperations(state, ctx.cwd, selectedIds, undoLeafId, {
+        ...options,
+        onProgress: (undoneIds, restored) => {
+          recordedIds = undoneIds
+          recordedFiles = restored
+          options?.onProgress?.(undoneIds, restored)
+        }
+      })
+      if (result.steps > 0) {
+        sessionGeneration += 1
+      }
+      return result
+    } finally {
+      if (recordedIds.length > 0) {
+        appendUndoEntry(ctx.sessionManager, recordedIds, recordedFiles)
+      }
+      if (activeSessionId) {
+        saveState(activeSessionId, state, branchIds)
+      }
     }
-    if (activeSessionId) {
-      saveState(activeSessionId, state)
-    }
-    return result
   }
 
   registerReverseLastCommands(pi, {
     pending,
+    getGeneration: () => sessionGeneration,
     getSelectionCandidates,
+    previewUndoRecentConflicts,
+    previewUndoSelectedConflicts,
     undoChanges,
     undoSelectedChanges
   })

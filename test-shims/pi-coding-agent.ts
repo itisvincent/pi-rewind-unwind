@@ -3,13 +3,17 @@ export type ExtensionSessionManager = {
   getLeafId(): string | null;
   getBranch?: () => Array<{
     id?: string;
+    parentId?: string | null;
     type?: string;
+    customType?: string;
     timestamp?: string | number;
     message?: { role?: string; timestamp?: number };
   }>;
   getEntries(): Array<{
     id?: string;
+    parentId?: string | null;
     type?: string;
+    customType?: string;
     timestamp?: string | number;
     message?: { role?: string; timestamp?: number };
   }>;
