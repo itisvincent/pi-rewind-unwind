@@ -5,9 +5,9 @@ import { isToolCallEventType } from '@earendil-works/pi-coding-agent'
 import { normalizeTimestampMs } from '@firstpick/pi-utils'
 import {
   applyTreeFileCheckoutDetailed,
+  assembleOperationsFromPathSequences,
   computeStackFromHistory,
   desiredFileState,
-  expectedCurrentDiskState,
   fileSnapshotMatchesPlanned,
   findOutsideDeletions,
   findUntrackedDiskEdits,
@@ -16,7 +16,6 @@ import {
   loadState,
   mergeDiskStackForPaths,
   plannedTreeFileChanges,
-  prependMaskedPrefixForPaths,
   pruneStaleAdoptions,
   pruneStalePins,
   readFileSnapshot,
@@ -27,6 +26,7 @@ import {
   TreeCheckoutError,
   type AdoptedFileState,
   type FileEncoding,
+  type PathOpEntry,
   type SessionEntryLike,
   type SessionUndoState,
   type UndoOperation
@@ -422,63 +422,153 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
           unalignedPaths.add(absPath)
         }
       }
-      // Preserve ONLY non-undone unshared prefix ops when previousDiskStack shares a later op
-      // on absPath with nextStack (e.g., declined jump -> new capture -> same-branch jump).
-      // Prepend strictly those prefix ops before nextStack's ops for absPath so selectively-undone
-      // predecessors and trailing descendant ops after lastSharedIdx are never retained.
-      const branchUndoneIds = new Set<string>()
-      for (const record of state.history) {
-        if (record.type !== 'undo') {
-          continue
-        }
+      // Preserve ONLY non-excluded unshared prefix ops in exact previousDiskStack chronological
+      // order when previousDiskStack shares a later op on absPath with nextStack. Excludes:
+      // 1. MAX_STACK-evicted same-branch captures (already folded into nextStack), and
+      // 2. Branch undo records that actually spliced into a surviving shared op (capIdx < uIdx).
+      // Keeps un-spliced undone ops (where undo preceded the surviving capture) so baseline
+      // restoration to root is never lost, and never appends un-emitted ops before lastSharedInNext.
+      const nextOpIds = new Set(nextStack.map((op) => op.id))
+      const branchCaptureIdx = new Map<string, number>()
+      const branchUndoIdx = new Map<string, number>()
+      for (let i = 0; i < state.history.length; i++) {
+        const record = state.history[i]!
+        const recordEntryId =
+          record.entryId ?? (record.type === 'capture' ? record.operation.sessionEntryId : undefined)
         const onBranch =
-          record.entryId !== undefined ? branchIds.has(record.entryId) : branchIds.size === 0
+          recordEntryId !== undefined
+            ? branchIds.has(recordEntryId)
+            : (record.type === 'capture' && record.legacy === true) || branchIds.size === 0
         if (!onBranch) {
           continue
         }
-        for (const id of record.operationIds) {
-          branchUndoneIds.add(id)
+        if (record.type === 'undo') {
+          for (const id of record.operationIds) {
+            if (!branchUndoIdx.has(id)) {
+              branchUndoIdx.set(id, i)
+            }
+          }
+        } else if (!branchCaptureIdx.has(record.operation.id)) {
+          branchCaptureIdx.set(record.operation.id, i)
         }
       }
-      const nextOpIds = new Set(nextStack.map((op) => op.id))
-      const nextPaths = new Set(nextStack.flatMap((op) => op.files.map((f) => f.absPath)))
-      const maskedPrefixByPath = new Map<string, UndoOperation[]>()
-      for (const absPath of nextPaths) {
-        if (
-          Object.prototype.hasOwnProperty.call(detail.writtenStats, absPath) ||
-          detail.deletedPaths.includes(absPath) ||
-          unalignedPaths.has(absPath)
-        ) {
+      const branchEvictedIds = new Set<string>()
+      for (const id of branchCaptureIdx.keys()) {
+        if (!nextOpIds.has(id) && !branchUndoIdx.has(id)) {
+          branchEvictedIds.add(id)
+        }
+      }
+
+      const prevByPath = new Map<string, PathOpEntry[]>()
+      for (const op of previousDiskStack) {
+        for (const file of op.files) {
+          let list = prevByPath.get(file.absPath)
+          if (!list) {
+            list = []
+            prevByPath.set(file.absPath, list)
+          }
+          list.push({ op, file })
+        }
+      }
+      const nextByPath = new Map<string, PathOpEntry[]>()
+      for (const op of nextStack) {
+        for (const file of op.files) {
+          let list = nextByPath.get(file.absPath)
+          if (!list) {
+            list = []
+            nextByPath.set(file.absPath, list)
+          }
+          list.push({ op, file })
+        }
+      }
+
+      const allDiskPaths = new Set<string>([...prevByPath.keys(), ...nextByPath.keys()])
+      const seqByPath = new Map<string, PathOpEntry[]>()
+      for (const absPath of allDiskPaths) {
+        const prevOpsOnPath = prevByPath.get(absPath) ?? []
+        const nextOpsOnPath = nextByPath.get(absPath) ?? []
+        if (unalignedPaths.has(absPath)) {
+          if (prevOpsOnPath.length > 0) {
+            seqByPath.set(absPath, prevOpsOnPath)
+          }
           continue
         }
-        const prevOpsOnPath = previousDiskStack.filter((op) =>
-          op.files.some((f) => f.absPath === absPath)
-        )
-        let lastSharedIdx = -1
-        for (let i = prevOpsOnPath.length - 1; i >= 0; i--) {
-          if (nextOpIds.has(prevOpsOnPath[i]!.id)) {
-            lastSharedIdx = i
-            break
+        if (
+          nextOpsOnPath.length > 0 &&
+          !Object.prototype.hasOwnProperty.call(detail.writtenStats, absPath) &&
+          !detail.deletedPaths.includes(absPath)
+        ) {
+          const nextById = new Map(nextOpsOnPath.map((e) => [e.op.id, e]))
+          let lastSharedIdx = -1
+          for (let i = prevOpsOnPath.length - 1; i >= 0; i--) {
+            if (nextById.has(prevOpsOnPath[i]!.op.id)) {
+              lastSharedIdx = i
+              break
+            }
+          }
+          const isExcludedPrefixOp = (idx: number): boolean => {
+            const id = prevOpsOnPath[idx]!.op.id
+            if (branchEvictedIds.has(id)) {
+              return true
+            }
+            const uIdx = branchUndoIdx.get(id)
+            if (uIdx === undefined) {
+              return false
+            }
+            for (let j = idx + 1; j <= lastSharedIdx; j++) {
+              const laterId = prevOpsOnPath[j]!.op.id
+              if (nextById.has(laterId)) {
+                const capIdx = branchCaptureIdx.get(laterId)
+                if (capIdx !== undefined && capIdx < uIdx) {
+                  return true
+                }
+              }
+            }
+            return false
+          }
+          let hasMaskedPrefix = false
+          if (lastSharedIdx > 0) {
+            for (let i = 0; i < lastSharedIdx; i++) {
+              const id = prevOpsOnPath[i]!.op.id
+              if (!nextById.has(id) && !isExcludedPrefixOp(i)) {
+                hasMaskedPrefix = true
+                break
+              }
+            }
+          }
+          if (hasMaskedPrefix) {
+            const pathSeq: PathOpEntry[] = []
+            const emittedIds = new Set<string>()
+            for (let i = 0; i <= lastSharedIdx; i++) {
+              const entry = prevOpsOnPath[i]!
+              const id = entry.op.id
+              if (emittedIds.has(id) || (!nextById.has(id) && isExcludedPrefixOp(i))) {
+                continue
+              }
+              emittedIds.add(id)
+              pathSeq.push(nextById.get(id) ?? entry)
+            }
+            const lastSharedId = prevOpsOnPath[lastSharedIdx]!.op.id
+            const lastSharedInNext = nextOpsOnPath.findIndex((e) => e.op.id === lastSharedId)
+            const trailingNext =
+              lastSharedInNext >= 0 ? nextOpsOnPath.slice(lastSharedInNext + 1) : []
+            for (const entry of trailingNext) {
+              if (!emittedIds.has(entry.op.id)) {
+                emittedIds.add(entry.op.id)
+                pathSeq.push(entry)
+              }
+            }
+            if (pathSeq.length > 0) {
+              seqByPath.set(absPath, pathSeq)
+            }
+            continue
           }
         }
-        if (lastSharedIdx > 0) {
-          const prefixOps = prevOpsOnPath
-            .slice(0, lastSharedIdx)
-            .filter((op) => !nextOpIds.has(op.id) && !branchUndoneIds.has(op.id))
-            .map((op) => ({ ...op, files: op.files.filter((f) => f.absPath === absPath) }))
-          if (prefixOps.length > 0) {
-            maskedPrefixByPath.set(absPath, prefixOps)
-          }
+        if (nextOpsOnPath.length > 0) {
+          seqByPath.set(absPath, nextOpsOnPath)
         }
       }
-      const mergedDiskStack =
-        unalignedPaths.size > 0
-          ? mergeDiskStackForPaths(nextStack, previousDiskStack, unalignedPaths)
-          : [...nextStack]
-      state.diskStack =
-        maskedPrefixByPath.size > 0
-          ? prependMaskedPrefixForPaths(mergedDiskStack, maskedPrefixByPath)
-          : mergedDiskStack
+      state.diskStack = assembleOperationsFromPathSequences(seqByPath, [previousDiskStack, nextStack])
 
       if (detail.restored.length > 0) {
         const suffix = detail.restored.length > 12 ? `\n...and ${detail.restored.length - 12} more` : ''

@@ -65,6 +65,7 @@ import {
   adoptCurrentDiskPaths,
   adoptUntrackedDiskEdits,
   applyTreeFileCheckoutDetailed,
+  assembleOperationsFromPathSequences,
   computeStackFromHistory,
   desiredFileState,
   findOutsideDeletions,
@@ -1471,22 +1472,6 @@ describe('TLA+ & Static regressions', () => {
     const root: SessionEntryLike = { id: 'root', type: 'message', message: { role: 'user', timestamp: 1 } }
     const nA: SessionEntryLike = { id: 'nA', type: 'message', message: { role: 'assistant', timestamp: 2 } }
     const nB: SessionEntryLike = { id: 'nB', type: 'message', message: { role: 'assistant', timestamp: 3 } }
-    const h = createHarness({ cwd, initialEntries: [root, nA], confirmImpl: async () => true })
-    const ctx = h.makeCtx()
-
-    await h.handlers.get('session_start')?.({}, ctx)
-    await h.handlers.get('tool_call')?.({ toolCallId: 'opA', toolName: 'write', input: { path: 'ua.txt' } }, ctx)
-    fs.writeFileSync(fileA, 'v1', 'utf8')
-    await h.handlers.get('tool_result')?.({ toolCallId: 'opA', isError: false }, ctx)
-
-    // Jump to root, move to nB, create opB (v0 -> v2)
-    h.setBranch([root])
-    await h.handlers.get('session_tree')?.({ oldLeafId: 'nA', newLeafId: 'root' }, ctx)
-    h.setBranch([root, nB])
-    await h.handlers.get('session_tree')?.({ oldLeafId: 'root', newLeafId: 'nB' }, ctx)
-    await h.handlers.get('tool_call')?.({ toolCallId: 'opB', toolName: 'write', input: { path: 'ua.txt' } }, ctx)
-    fs.writeFileSync(fileA, 'v2', 'utf8')
-    await h.handlers.get('tool_result')?.({ toolCallId: 'opB', isError: false }, ctx)
 
     // Outside-delete fileA at nA and decline "Files deleted outside pi" on nA -> nB (disk does NOT match opB's desired 'v2'):
     // fileA is genuinely unaligned so opA must remain last in diskStack (not overridden by opB!)
@@ -2599,7 +2584,7 @@ describe('TLA+ & Static regressions', () => {
     const inc = path.join(cwd, 'inc.txt')
     const i1 = makeOp('i1', inc, { exists: true, content: 'v0' }, { exists: true, content: 'v1' })
     const i2 = makeOp('i2', inc, { exists: true, content: 'manual' }, { exists: true, content: 'v2' })
-    expect(updateDiskStackAfterUndo([i1, i2], [], new Set(['i2']), new Set([inc]))).toEqual([])
+    expect(updateDiskStackAfterUndo([i1, i2], [i1, i2], [], new Set(['i2']), new Set([inc]))).toEqual([])
   })
 
   it('R3-P1-C: consenting /tree jump aligns diskStack and diskMeta when disk matches desired target', async () => {
@@ -2727,5 +2712,465 @@ describe('TLA+ & Static regressions', () => {
     const saved = loadState('r3-p2-stack')
     expect(saved.stack.map((o) => o.id)).toEqual(['opB'])
     expect(saved.diskStack?.map((o) => o.id)).toEqual(['opA'])
+  })
+
+  // --- Round-4 Blind Review Regressions (2 P1, 4 P2) ---
+
+  it('R4-P1-A: masked prefix preserves exact chronological order for interleaved single-file and multi-file ops', async () => {
+    // Scenario 1: root -> n1 -> nA / root -> n1 -> nB -> nB2:
+    // op1(v0->v1) at n1, op2(v1->v2) at nA, declined nA->nB, op3(v2->v3) at nB, no-op nB->nB2.
+    // Must preserve diskStack = [op1, op2, op3] (NOT [op2, op1, op3]).
+    const root: SessionEntryLike = { id: 'root', type: 'message', message: { role: 'user', timestamp: 1 } }
+    const n1: SessionEntryLike = { id: 'n1', type: 'message', message: { role: 'assistant', timestamp: 2 } }
+    const nA: SessionEntryLike = { id: 'nA', type: 'message', message: { role: 'assistant', timestamp: 3 } }
+    const nB: SessionEntryLike = { id: 'nB', type: 'message', message: { role: 'assistant', timestamp: 4 } }
+    const nB2: SessionEntryLike = { id: 'nB2', type: 'message', message: { role: 'assistant', timestamp: 5 } }
+
+    const setupScenario1 = async (sessionId: string) => {
+      const { cwd } = setupTempWorkspace()
+      const absPath = path.join(cwd, 'a.txt')
+      fs.writeFileSync(absPath, 'v0', 'utf8')
+      let confirmAnswer = true
+      const titles: string[] = []
+      const h = createHarness({
+        cwd,
+        sessionId,
+        initialEntries: [root, n1],
+        confirmImpl: async (title) => {
+          titles.push(title)
+          return confirmAnswer
+        }
+      })
+      const ctx = h.makeCtx()
+      await h.handlers.get('session_start')?.({}, ctx)
+      await h.handlers.get('tool_call')?.({ toolCallId: 'op1', toolName: 'write', input: { path: 'a.txt' } }, ctx)
+      fs.writeFileSync(absPath, 'v1', 'utf8')
+      await h.handlers.get('tool_result')?.({ toolCallId: 'op1', isError: false }, ctx)
+      await h.handlers.get('turn_end')?.({}, ctx)
+
+      h.setBranch([root, n1, nA])
+      await h.handlers.get('tool_call')?.({ toolCallId: 'op2', toolName: 'write', input: { path: 'a.txt' } }, ctx)
+      fs.writeFileSync(absPath, 'v2', 'utf8')
+      await h.handlers.get('tool_result')?.({ toolCallId: 'op2', isError: false }, ctx)
+      await h.handlers.get('turn_end')?.({}, ctx)
+
+      confirmAnswer = false
+      h.setBranch([root, n1, nB])
+      await h.handlers.get('session_tree')?.({ oldLeafId: 'nA', newLeafId: 'nB' }, ctx)
+      await h.handlers.get('tool_call')?.({ toolCallId: 'op3', toolName: 'write', input: { path: 'a.txt' } }, ctx)
+      fs.writeFileSync(absPath, 'v3', 'utf8')
+      await h.handlers.get('tool_result')?.({ toolCallId: 'op3', isError: false }, ctx)
+      await h.handlers.get('turn_end')?.({}, ctx)
+
+      confirmAnswer = true
+      h.setBranch([root, n1, nB, nB2])
+      await h.handlers.get('session_tree')?.({ oldLeafId: 'nB', newLeafId: 'nB2' }, ctx)
+      return { cwd, absPath, h, ctx, titles }
+    }
+
+    // Branch A: rewind nB2 -> root must restore 'v0' (NOT 'v1')
+    const s1Root = await setupScenario1('r4-p1a-1')
+    expect(loadState('r4-p1a-1').diskStack?.map((o) => o.id)).toEqual(['op1', 'op2', 'op3'])
+    s1Root.h.setBranch([root])
+    await s1Root.h.handlers.get('session_tree')?.({ oldLeafId: 'nB2', newLeafId: 'root' }, s1Root.ctx)
+    expect(fs.readFileSync(s1Root.absPath, 'utf8')).toBe('v0')
+
+    // Branch B (fresh workspace, intact diskMeta): /undo 1 restores 'v2', leaves [op1, op2], and nB2 -> nA has zero prompts
+    const s1Undo = await setupScenario1('r4-p1a-1-undo')
+    expect(loadState('r4-p1a-1-undo').diskStack?.map((o) => o.id)).toEqual(['op1', 'op2', 'op3'])
+    await s1Undo.h.commands.get('undo')?.handler('1', s1Undo.ctx)
+    expect(fs.readFileSync(s1Undo.absPath, 'utf8')).toBe('v2')
+    expect(loadState('r4-p1a-1-undo').diskStack?.map((o) => o.id)).toEqual(['op1', 'op2'])
+    s1Undo.titles.length = 0
+    s1Undo.h.setBranch([root, n1, nA])
+    await s1Undo.h.handlers.get('session_tree')?.({ oldLeafId: 'nB2', newLeafId: 'nA' }, s1Undo.ctx)
+    expect(s1Undo.titles).toEqual([])
+
+    const { cwd } = s1Root
+    // Scenario 2: multi-file [op1(B), op2(A,B), op3(A,B)] with nextStack=[op3(A,B)] (A before B).
+    const fileA = path.join(cwd, 'ma.txt')
+    const fileB = path.join(cwd, 'mb.txt')
+    fs.writeFileSync(fileA, 'a2', 'utf8')
+    fs.writeFileSync(fileB, 'b3', 'utf8')
+    const op1: UndoOperation = {
+      id: 'mp1',
+      toolName: 'write',
+      timestamp: 1,
+      files: [{ absPath: fileB, previousExists: true, previousContent: 'b0', afterExists: true, afterContent: 'b1' }]
+    }
+    const op2: UndoOperation = {
+      id: 'mp2',
+      toolName: 'write',
+      timestamp: 2,
+      files: [
+        { absPath: fileA, previousExists: true, previousContent: 'a0', afterExists: true, afterContent: 'a1' },
+        { absPath: fileB, previousExists: true, previousContent: 'b1', afterExists: true, afterContent: 'b2' }
+      ]
+    }
+    const op3: UndoOperation = {
+      id: 'mp3',
+      toolName: 'write',
+      timestamp: 3,
+      files: [
+        { absPath: fileA, previousExists: true, previousContent: 'a1', afterExists: true, afterContent: 'a2' },
+        { absPath: fileB, previousExists: true, previousContent: 'b2', afterExists: true, afterContent: 'b3' }
+      ]
+    }
+    saveState('r4-p1a-2', {
+      stack: [op3],
+      diskStack: [op1, op2, op3],
+      history: [{ type: 'capture', entryId: 'nB', operation: op3 }]
+    })
+    const hMulti = createHarness({
+      cwd,
+      sessionId: 'r4-p1a-2',
+      initialEntries: [root, nB],
+      confirmImpl: async () => true
+    })
+    const cMulti = hMulti.makeCtx()
+    await hMulti.handlers.get('session_start')?.({}, cMulti)
+    hMulti.setBranch([root, nB, nB2])
+    await hMulti.handlers.get('session_tree')?.({ oldLeafId: 'nB', newLeafId: 'nB2' }, cMulti)
+    expect(loadState('r4-p1a-2').diskStack?.map((o) => o.id)).toEqual(['mp1', 'mp2', 'mp3'])
+
+    hMulti.setBranch([root])
+    await hMulti.handlers.get('session_tree')?.({ oldLeafId: 'nB2', newLeafId: 'root' }, cMulti)
+    expect(fs.readFileSync(fileA, 'utf8')).toBe('a0')
+    expect(fs.readFileSync(fileB, 'utf8')).toBe('b0')
+
+    // Scenario 3 (TLC-caught trace from AncestorChainAndUndoOrder):
+    // n1: op1(v0->v1) -> n1->root (Yes) -> root->nA (No) -> nA: op2(v0->v2) -> nA->n1 (No) ->
+    // n1: op3(v2->v3) -> no-op n1->n1 must yield diskStack=[op2, op3] (NOT [op2, op3, op1]),
+    // and n1->root must restore 'v0' with zero "Untracked file edits" prompts.
+    const s3File = path.join(cwd, 'tlc-r4.txt')
+    fs.writeFileSync(s3File, 'v0', 'utf8')
+    let s3Confirm = true
+    const s3Titles: string[] = []
+    const h3 = createHarness({
+      cwd,
+      sessionId: 'r4-p1a-3',
+      initialEntries: [root, n1],
+      confirmImpl: async (title) => {
+        s3Titles.push(title)
+        return s3Confirm
+      }
+    })
+    const c3 = h3.makeCtx()
+    await h3.handlers.get('session_start')?.({}, c3)
+    await h3.handlers.get('tool_call')?.({ toolCallId: 't1', toolName: 'write', input: { path: 'tlc-r4.txt' } }, c3)
+    fs.writeFileSync(s3File, 'v1', 'utf8')
+    await h3.handlers.get('tool_result')?.({ toolCallId: 't1', isError: false }, c3)
+    await h3.handlers.get('turn_end')?.({}, c3)
+
+    h3.setBranch([root])
+    await h3.handlers.get('session_tree')?.({ oldLeafId: 'n1', newLeafId: 'root' }, c3)
+    expect(fs.readFileSync(s3File, 'utf8')).toBe('v0')
+
+    s3Confirm = false
+    h3.setBranch([root, n1, nA])
+    await h3.handlers.get('session_tree')?.({ oldLeafId: 'root', newLeafId: 'nA' }, c3)
+    await h3.handlers.get('tool_call')?.({ toolCallId: 't2', toolName: 'write', input: { path: 'tlc-r4.txt' } }, c3)
+    fs.writeFileSync(s3File, 'v2', 'utf8')
+    await h3.handlers.get('tool_result')?.({ toolCallId: 't2', isError: false }, c3)
+    await h3.handlers.get('turn_end')?.({}, c3)
+
+    s3Confirm = false
+    h3.setBranch([root, n1])
+    await h3.handlers.get('session_tree')?.({ oldLeafId: 'nA', newLeafId: 'n1' }, c3)
+    await h3.handlers.get('tool_call')?.({ toolCallId: 't3', toolName: 'write', input: { path: 'tlc-r4.txt' } }, c3)
+    fs.writeFileSync(s3File, 'v3', 'utf8')
+    await h3.handlers.get('tool_result')?.({ toolCallId: 't3', isError: false }, c3)
+    await h3.handlers.get('turn_end')?.({}, c3)
+
+    s3Confirm = true
+    await h3.handlers.get('session_tree')?.({ oldLeafId: 'n1', newLeafId: 'n1' }, c3)
+    expect(loadState('r4-p1a-3').diskStack?.map((o) => o.id)).toEqual(['t2', 't3'])
+
+    s3Titles.length = 0
+    h3.setBranch([root])
+    await h3.handlers.get('session_tree')?.({ oldLeafId: 'n1', newLeafId: 'root' }, c3)
+    expect(s3Titles).not.toContain('Untracked file edits')
+    expect(fs.readFileSync(s3File, 'utf8')).toBe('v0')
+
+    // Scenario 4 (2nd TLC-caught trace from AncestorChainAndUndoOrder):
+    // n1: s4-1(v0->v1) -> nA: undo(s4-1) -> nA->n1 (Yes -> 'v1') -> n1: s4-2(v1->v2) ->
+    // n1->nA (no-op): undo(s4-1) preceded s4-2 so s4-2 was NOT spliced with 'v0'.
+    // Must keep ['s4-1', 's4-2'] in diskStack and restore 'v0' on nA->root (NOT 'v1').
+    const s4File = path.join(cwd, 'tlc-r4-unspliced.txt')
+    fs.writeFileSync(s4File, 'v2', 'utf8')
+    const s4Op1 = makeOp('s4-1', s4File, { exists: true, content: 'v0' }, { exists: true, content: 'v1' }, { sessionEntryId: 'n1' })
+    const s4Op2 = makeOp('s4-2', s4File, { exists: true, content: 'v1' }, { exists: true, content: 'v2' }, { sessionEntryId: 'n1' })
+    saveState('r4-p1a-4', {
+      stack: [s4Op1, s4Op2],
+      diskStack: [s4Op1, s4Op2],
+      history: [
+        { type: 'capture', entryId: 'n1', operation: s4Op1 },
+        { type: 'undo', entryId: 'nA', operationIds: ['s4-1'] },
+        { type: 'capture', entryId: 'n1', operation: s4Op2 }
+      ]
+    })
+    const h4 = createHarness({ cwd, sessionId: 'r4-p1a-4', initialEntries: [root, n1], confirmImpl: async () => true })
+    const c4 = h4.makeCtx()
+    await h4.handlers.get('session_start')?.({}, c4)
+    h4.setBranch([root, n1, nA])
+    await h4.handlers.get('session_tree')?.({ oldLeafId: 'n1', newLeafId: 'nA' }, c4)
+    expect(loadState('r4-p1a-4').diskStack?.map((o) => o.id)).toEqual(['s4-1', 's4-2'])
+
+    h4.setBranch([root])
+    await h4.handlers.get('session_tree')?.({ oldLeafId: 'nA', newLeafId: 'root' }, c4)
+    expect(fs.readFileSync(s4File, 'utf8')).toBe('v0')
+  })
+
+  it('R4-P1-B: updateDiskStackAfterUndo keeps missing remOps, checks prevStack for empty remOps, and merges multi-file order cleanly', async () => {
+    const { cwd } = setupTempWorkspace()
+    const root: SessionEntryLike = { id: 'root', type: 'message', message: { role: 'user', timestamp: 1 } }
+    const n1: SessionEntryLike = { id: 'n1', type: 'message', message: { role: 'assistant', timestamp: 2 } }
+    const n2: SessionEntryLike = { id: 'n2', type: 'message', message: { role: 'assistant', timestamp: 3 } }
+    const nA: SessionEntryLike = { id: 'nA', type: 'message', message: { role: 'assistant', timestamp: 4 } }
+
+    // Scenario 1: prevDiskStack=[op1], stack=[op1, op2], selective undo of op1 keeps [op2'] in diskStack
+    const titles: string[] = []
+    const setupR4P1B1 = async (sessionId: string) => {
+      const ws = setupTempWorkspace()
+      const s1File = path.join(ws.cwd, 's1.txt')
+      fs.writeFileSync(s1File, 'v0', 'utf8')
+      let confirmAnswer = true
+      const h1 = createHarness({
+        cwd: ws.cwd,
+        sessionId,
+        initialEntries: [root, n1],
+        confirmImpl: async (title) => {
+          titles.push(title)
+          return confirmAnswer
+        }
+      })
+      const c1 = h1.makeCtx()
+      await h1.handlers.get('session_start')?.({}, c1)
+      await h1.handlers.get('tool_call')?.({ toolCallId: 'op1', toolName: 'write', input: { path: 's1.txt' } }, c1)
+      fs.writeFileSync(s1File, 'v1', 'utf8')
+      await h1.handlers.get('tool_result')?.({ toolCallId: 'op1', isError: false }, c1)
+      await h1.handlers.get('turn_end')?.({}, c1)
+
+      h1.setBranch([root, n1, nA])
+      await h1.handlers.get('tool_call')?.({ toolCallId: 'op2', toolName: 'write', input: { path: 's1.txt' } }, c1)
+      fs.writeFileSync(s1File, 'v2', 'utf8')
+      await h1.handlers.get('tool_result')?.({ toolCallId: 'op2', isError: false }, c1)
+      await h1.handlers.get('turn_end')?.({}, c1)
+
+      confirmAnswer = true
+      h1.setBranch([root, n1])
+      await h1.handlers.get('session_tree')?.({ oldLeafId: 'nA', newLeafId: 'n1' }, c1)
+      expect(fs.readFileSync(s1File, 'utf8')).toBe('v1')
+
+      confirmAnswer = false
+      h1.setBranch([root, n1, nA])
+      await h1.handlers.get('session_tree')?.({ oldLeafId: 'n1', newLeafId: 'nA' }, c1)
+
+      const st1 = loadState(sessionId)
+      expect(st1.stack.map((o) => o.id)).toEqual(['op1', 'op2'])
+      expect(st1.diskStack?.map((o) => o.id)).toEqual(['op1'])
+      const sel1 = undoSelectedOperations(st1, ws.cwd, new Set(['op1']), 'nA', {
+        activeBranchEntryIds: new Set(['root', 'n1', 'nA'])
+      })
+      expect(sel1.blocked).toBeUndefined()
+      expect(sel1.steps).toBe(1)
+      expect(fs.readFileSync(s1File, 'utf8')).toBe('v2')
+      expect(st1.diskStack?.map((o) => o.id)).toEqual(['op2'])
+      saveState(sessionId, st1)
+      confirmAnswer = true
+      await h1.handlers.get('session_start')?.({}, c1)
+      return { cwd: ws.cwd, s1File, h1, c1 }
+    }
+
+    // Verify rewind to root restores 'v0'
+    const b1Root = await setupR4P1B1('r4-p1b-1')
+    b1Root.h1.setBranch([root])
+    await b1Root.h1.handlers.get('session_tree')?.({ oldLeafId: 'nA', newLeafId: 'root' }, b1Root.c1)
+    expect(fs.readFileSync(b1Root.s1File, 'utf8')).toBe('v0')
+
+    // Verify /undo 1 on op2' succeeds unblocked and restores 'v0' (fresh workspace, intact diskMeta)
+    const b1Undo = await setupR4P1B1('r4-p1b-1-undo')
+    await b1Undo.h1.commands.get('undo')?.handler('1', b1Undo.c1)
+    expect(fs.readFileSync(b1Undo.s1File, 'utf8')).toBe('v0')
+
+    // Scenario 2: declined jump leaves prevDiskStack=[op1, op2] while stack=[op2'(prev=v0), op3(b)].
+    // Undoing op2' must empty diskStack for a.txt instead of keeping stale [op1].
+    const a2 = path.join(cwd, 'a2.txt')
+    const b2 = path.join(cwd, 'b2.txt')
+    fs.writeFileSync(a2, 'v2', 'utf8')
+    fs.writeFileSync(b2, 'b0', 'utf8')
+    const u1 = makeOp('u1', a2, { exists: true, content: 'v0' }, { exists: true, content: 'v1' }, { sessionEntryId: 'n1' })
+    const u2 = makeOp('u2', a2, { exists: true, content: 'v1' }, { exists: true, content: 'v2' }, { sessionEntryId: 'n1' })
+    const u2Prime = makeOp('u2', a2, { exists: true, content: 'v0' }, { exists: true, content: 'v2' }, { sessionEntryId: 'n1' })
+    const u3 = makeOp('u3', b2, { exists: true, content: 'b0' }, { exists: true, content: 'b1' }, { sessionEntryId: 'n2' })
+    saveState('r4-p1b-2', {
+      stack: [u2Prime, u3],
+      diskStack: [u1, u2],
+      history: [
+        { type: 'capture', entryId: 'n1', operation: u1 },
+        { type: 'capture', entryId: 'n1', operation: u2 },
+        { type: 'undo', entryId: 'n2', operationIds: ['u1'] },
+        { type: 'capture', entryId: 'n2', operation: u3 }
+      ]
+    })
+    const st2 = loadState('r4-p1b-2')
+    const sel2 = undoSelectedOperations(st2, cwd, new Set(['u2']), 'n2', {
+      activeBranchEntryIds: new Set(['root', 'n1', 'n2'])
+    })
+    expect(sel2.steps).toBe(1)
+    expect(fs.readFileSync(a2, 'utf8')).toBe('v0')
+    expect((st2.diskStack ?? []).filter((o) => o.files.some((f) => f.absPath === a2))).toEqual([])
+    saveState('r4-p1b-2', st2)
+
+    titles.length = 0
+    const h2 = createHarness({
+      cwd,
+      sessionId: 'r4-p1b-2',
+      initialEntries: [root, n1, n2],
+      confirmImpl: async (title) => {
+        titles.push(title)
+        return true
+      }
+    })
+    const c2 = h2.makeCtx()
+    await h2.handlers.get('session_start')?.({}, c2)
+    h2.setBranch([root])
+    await h2.handlers.get('session_tree')?.({ oldLeafId: 'n2', newLeafId: 'root' }, c2)
+    expect(titles).not.toContain('Untracked file edits')
+
+    // Scenario 3: multi-file topological merge, checkout foreign-after drop, and cycle fallback
+    const mfA = path.join(cwd, 'mfa.txt')
+    const mfB = path.join(cwd, 'mfb.txt')
+    const mOp1 = makeOp('mo1', mfA, { exists: true, content: 'a0' }, { exists: true, content: 'a1' })
+    const mOp2 = makeOp('mo2', mfA, { exists: true, content: 'a1' }, { exists: true, content: 'a2' })
+    const mOp2Prime = makeOp('mo2', mfA, { exists: true, content: 'a0' }, { exists: true, content: 'a2' })
+    const mOp3B: UndoOperation = {
+      id: 'mo3',
+      toolName: 'write',
+      timestamp: 3,
+      files: [{ absPath: mfB, previousExists: true, previousContent: 'b0', afterExists: true, afterContent: 'b1' }]
+    }
+    const mOp3AB: UndoOperation = {
+      id: 'mo3',
+      toolName: 'write',
+      timestamp: 3,
+      files: [
+        { absPath: mfA, previousExists: true, previousContent: 'a2', afterExists: true, afterContent: 'a3' },
+        { absPath: mfB, previousExists: true, previousContent: 'b0', afterExists: true, afterContent: 'b1' }
+      ]
+    }
+    const merged = updateDiskStackAfterUndo(
+      [mOp3B],
+      [mOp1, mOp2, mOp3AB],
+      [mOp2Prime, mOp3AB],
+      new Set(['mo1']),
+      new Set([mfA]),
+      'checkout'
+    )
+    expect(merged.map((o) => o.id)).toEqual(['mo2', 'mo3'])
+    expect(merged[1]?.files.map((f) => f.absPath).sort()).toEqual([mfA, mfB].sort())
+
+    // Checkout mode drops foreign op2 when undoing op3 from prevDiskStack=[op1, op2, op3]
+    const f1 = makeOp('fo1', mfA, { exists: true, content: 'a0' }, { exists: true, content: 'a1' })
+    const f2 = makeOp('fo2', mfA, { exists: true, content: 'a1' }, { exists: true, content: 'a2' })
+    const f3 = makeOp('fo3', mfA, { exists: true, content: 'a2' }, { exists: true, content: 'a3' })
+    const f3OnStack = makeOp('fo3', mfA, { exists: true, content: 'a1' }, { exists: true, content: 'a3' })
+    const dropped = updateDiskStackAfterUndo(
+      [f1, f2, f3],
+      [f1, f3OnStack],
+      [f1],
+      new Set(['fo3']),
+      new Set([mfA]),
+      'checkout'
+    )
+    expect(dropped.map((o) => o.id)).toEqual(['fo1'])
+
+    // Synthetic cycle fallback terminates and preserves per-path sequences verbatim
+    const cOp1 = makeOp('cyc1', mfA, { exists: true, content: 'a0' }, { exists: true, content: 'a1' })
+    const cOp2 = makeOp('cyc2', mfA, { exists: true, content: 'a1' }, { exists: true, content: 'a2' })
+    const cOp1B = makeOp('cyc1', mfB, { exists: true, content: 'b1' }, { exists: true, content: 'b2' })
+    const cOp2B = makeOp('cyc2', mfB, { exists: true, content: 'b0' }, { exists: true, content: 'b1' })
+    const cycSeq = new Map([
+      [mfA, [{ op: cOp1, file: cOp1.files[0]! }, { op: cOp2, file: cOp2.files[0]! }]],
+      [mfB, [{ op: cOp2B, file: cOp2B.files[0]! }, { op: cOp1B, file: cOp1B.files[0]! }]]
+    ])
+    const cycOut = assembleOperationsFromPathSequences(cycSeq, [])
+    expect(cycOut.filter((o) => o.files.some((f) => f.absPath === mfA)).map((o) => o.id)).toEqual(['cyc1', 'cyc2'])
+    expect(cycOut.filter((o) => o.files.some((f) => f.absPath === mfB)).map((o) => o.id)).toEqual(['cyc2', 'cyc1'])
+  })
+
+  it('R4-P2: undoSelectedOperations no-op refreshes diskMeta and MAX_STACK-evicted same-branch op is not re-prepended', async () => {
+    // P2 #3: manually reverting v1 -> v0 (with new mtime) then selective undo refreshes diskMeta
+    const { cwd } = setupTempWorkspace()
+    const absPath = path.join(cwd, 'noop.txt')
+    fs.writeFileSync(absPath, 'v0', 'utf8')
+    const root: SessionEntryLike = { id: 'root', type: 'message', message: { role: 'user', timestamp: 1 } }
+    const nA: SessionEntryLike = { id: 'nA', type: 'message', message: { role: 'assistant', timestamp: 2 } }
+    const nB: SessionEntryLike = { id: 'nB', type: 'message', message: { role: 'assistant', timestamp: 3 } }
+    const titles: string[] = []
+    const h = createHarness({
+      cwd,
+      sessionId: 'r4-p2-3',
+      initialEntries: [root, nA],
+      confirmImpl: async (title) => {
+        titles.push(title)
+        return true
+      }
+    })
+    const ctx = h.makeCtx()
+    await h.handlers.get('session_start')?.({}, ctx)
+    await h.handlers.get('tool_call')?.({ toolCallId: 'nop1', toolName: 'write', input: { path: 'noop.txt' } }, ctx)
+    fs.writeFileSync(absPath, 'v1', 'utf8')
+    await h.handlers.get('tool_result')?.({ toolCallId: 'nop1', isError: false }, ctx)
+
+    // Manual revert back to 'v0' with a distinct mtime so diskMeta is stale
+    fs.writeFileSync(absPath, 'v0', 'utf8')
+    const bumped = new Date(Date.now() + 5000)
+    fs.utimesSync(absPath, bumped, bumped)
+
+    const st = loadState('r4-p2-3')
+    const sel = undoSelectedOperations(st, cwd, new Set(['nop1']), 'nA', {
+      activeBranchEntryIds: new Set(['root', 'nA'])
+    })
+    expect(sel.steps).toBe(1)
+    expect(sel.restored).toEqual([])
+    expect(st.diskMeta?.[absPath]?.mtimeMs).toBeCloseTo(bumped.getTime(), -1)
+    saveState('r4-p2-3', st)
+
+    await h.handlers.get('session_start')?.({}, ctx)
+    titles.length = 0
+    h.setBranch([root, nB])
+    await h.handlers.get('session_tree')?.({ oldLeafId: 'nA', newLeafId: 'nB' }, ctx)
+    expect(titles).toEqual([])
+
+    // P2 #4: MAX_STACK + 1 captures on same branch -> evicted op1 must NOT be re-prepended on no-op /tree
+    const evFile = path.join(cwd, 'ev.txt')
+    fs.writeFileSync(evFile, `v${MAX_STACK + 1}`, 'utf8')
+    const ops: UndoOperation[] = []
+    for (let i = 1; i <= MAX_STACK + 1; i++) {
+      ops.push(
+        makeOp(
+          `ev-${i}`,
+          evFile,
+          { exists: true, content: `v${i - 1}` },
+          { exists: true, content: `v${i}` },
+          { sessionEntryId: 'nA' }
+        )
+      )
+    }
+    saveState('r4-p2-4', {
+      stack: ops.slice(1),
+      diskStack: ops,
+      history: ops.map((op) => ({ type: 'capture' as const, entryId: 'nA', operation: op }))
+    })
+    const hEv = createHarness({ cwd, sessionId: 'r4-p2-4', initialEntries: [root, nA], confirmImpl: async () => true })
+    const cEv = hEv.makeCtx()
+    await hEv.handlers.get('session_start')?.({}, cEv)
+    hEv.setBranch([root, nA, nB])
+    await hEv.handlers.get('session_tree')?.({ oldLeafId: 'nA', newLeafId: 'nB' }, cEv)
+    const savedEv = loadState('r4-p2-4')
+    expect(savedEv.diskStack).toHaveLength(MAX_STACK)
+    expect(savedEv.diskStack?.[0]?.id).toBe('ev-2')
+    expect(savedEv.diskStack?.[0]?.files[0]?.previousContent).toBe('v0')
   })
 })

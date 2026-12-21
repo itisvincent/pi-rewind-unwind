@@ -1149,141 +1149,254 @@ function sliceOpToPath(op: UndoOperation, absPath: string): UndoOperation {
   return { ...op, files: op.files.filter((f) => f.absPath === absPath) }
 }
 
-/**
- * Prepend per-path masked un-reverted prefix ops in front of `diskStack`
- * without retaining trailing descendant ops after the last shared op.
- */
-export function prependMaskedPrefixForPaths(
-  diskStack: UndoOperation[],
-  prefixByPath: Map<string, UndoOperation[]>
-): UndoOperation[] {
-  if (prefixByPath.size === 0) {
-    return [...diskStack]
+export type PathOpEntry = {
+  op: UndoOperation
+  file: FileSnapshot
+}
+
+function pathEntries(stack: UndoOperation[], absPath: string): PathOpEntry[] {
+  const entries: PathOpEntry[] = []
+  for (const op of stack) {
+    const file = op.files.find((item) => item.absPath === absPath)
+    if (file) {
+      entries.push({ op, file })
+    }
   }
-  const prefixOps: UndoOperation[] = []
-  const byId = new Map<string, UndoOperation>()
-  for (const ops of prefixByPath.values()) {
-    for (const op of ops) {
-      const existing = byId.get(op.id)
-      if (existing) {
-        const seenPaths = new Set(existing.files.map((f) => f.absPath))
-        const extra = op.files.filter((f) => !seenPaths.has(f.absPath))
-        if (extra.length > 0) {
-          existing.files = [...existing.files, ...extra]
-        }
-      } else {
-        const cloned: UndoOperation = { ...op, files: [...op.files] }
-        byId.set(op.id, cloned)
-        prefixOps.push(cloned)
+  return entries
+}
+
+function fileSnapshotsEqual(a: FileSnapshot, b: FileSnapshot): boolean {
+  return (
+    a.previousExists === b.previousExists &&
+    a.previousContent === b.previousContent &&
+    (a.previousEncoding ?? 'utf8') === (b.previousEncoding ?? 'utf8') &&
+    a.afterExists === b.afterExists &&
+    a.afterContent === b.afterContent &&
+    (a.afterEncoding ?? 'utf8') === (b.afterEncoding ?? 'utf8')
+  )
+}
+
+/**
+ * Assemble a combined operation list from per-path chronological sequences using
+ * head-pointer topological merge, breaking ties by earliest occurrence across
+ * `orderHintLists`. Guarantees `operationsTouchingPath(result, p)` equals
+ * `seqByPath.get(p)` in exact order and content for every path `p`.
+ */
+export function assembleOperationsFromPathSequences(
+  seqByPath: Map<string, PathOpEntry[]>,
+  orderHintLists: UndoOperation[][]
+): UndoOperation[] {
+  const rank = new Map<string, number>()
+  let nextRank = 0
+  for (const list of orderHintLists) {
+    for (const op of list) {
+      if (!rank.has(op.id)) {
+        rank.set(op.id, nextRank++)
       }
     }
   }
-  return [...prefixOps, ...diskStack]
+
+  const paths = [...seqByPath.keys()].filter((p) => (seqByPath.get(p)?.length ?? 0) > 0)
+  const cursor = new Map<string, number>()
+  let remainingTotal = 0
+  for (const p of paths) {
+    cursor.set(p, 0)
+    remainingTotal += seqByPath.get(p)!.length
+  }
+
+  const result: UndoOperation[] = []
+  while (remainingTotal > 0) {
+    const headIds: string[] = []
+    const seenHeadIds = new Set<string>()
+    for (const p of paths) {
+      const idx = cursor.get(p)!
+      const seq = seqByPath.get(p)!
+      if (idx < seq.length) {
+        const id = seq[idx]!.op.id
+        if (!seenHeadIds.has(id)) {
+          seenHeadIds.add(id)
+          headIds.push(id)
+        }
+      }
+    }
+
+    let bestId: string | undefined
+    let bestRank = Number.MAX_SAFE_INTEGER
+    for (const id of headIds) {
+      let blocked = false
+      for (const p of paths) {
+        const idx = cursor.get(p)!
+        const seq = seqByPath.get(p)!
+        for (let j = idx + 1; j < seq.length; j++) {
+          if (seq[j]!.op.id === id) {
+            blocked = true
+            break
+          }
+        }
+        if (blocked) {
+          break
+        }
+      }
+      if (blocked) {
+        continue
+      }
+      const r = rank.get(id) ?? Number.MAX_SAFE_INTEGER
+      if (bestId === undefined || r < bestRank) {
+        bestId = id
+        bestRank = r
+      }
+    }
+
+    if (bestId !== undefined) {
+      let metaOp: UndoOperation | undefined
+      const files: FileSnapshot[] = []
+      for (const p of paths) {
+        const idx = cursor.get(p)!
+        const seq = seqByPath.get(p)!
+        if (idx < seq.length && seq[idx]!.op.id === bestId) {
+          const entry = seq[idx]!
+          if (!metaOp) {
+            metaOp = entry.op
+          }
+          files.push(entry.file)
+          cursor.set(p, idx + 1)
+          remainingTotal -= 1
+        }
+      }
+      if (metaOp && files.length > 0) {
+        result.push({ ...metaOp, files })
+      }
+    } else {
+      // Defensive fallback for synthetic cycles: emit one single-file op for the first unfinished path.
+      for (const p of paths) {
+        const idx = cursor.get(p)!
+        const seq = seqByPath.get(p)!
+        if (idx < seq.length) {
+          const entry = seq[idx]!
+          result.push({ ...entry.op, files: [entry.file] })
+          cursor.set(p, idx + 1)
+          remainingTotal -= 1
+          break
+        }
+      }
+    }
+  }
+
+  return result
 }
 
 /**
  * Surgically update `prevDiskStack` after undoing `undoneIds` on `targetPaths`:
- * - Only splice `undoneIds` out of `prevOps` when NO foreign op follows `firstUndoneIdx`
- *   AND (when `remOps` is empty) the surviving prefix's last `after*` matches what was restored.
- * - If foreign ops follow `firstUndoneIdx` (overwritten by the undo), drop `prevOps.slice(firstUndoneIdx)`
- *   and combine deduplicated surviving prefix ops with `remOps` (keeping `remOps`'s version for shared IDs).
- * - If `firstUndoneIdx < 0`, replace the path's entries with `remOps`.
+ * - Non-target paths preserve `prevDiskStack` entries verbatim.
+ * - Only splice `undoneIds` out of `prevOps` when NO foreign op follows `firstUndoneIdx`,
+ *   NO op in `remOps` is missing from `prevOps`, and the spliced sequence matches `remOps`.
+ * - When `remOps` is empty, check prefix compatibility against the undone op in `prevStack`
+ *   (the actual restored baseline), not stale `prevDiskStack`.
+ * - Reassemble across all paths with topological merge so multi-file order is never inverted.
  */
 export function updateDiskStackAfterUndo(
   prevDiskStack: UndoOperation[],
+  prevStack: UndoOperation[],
   remainingStack: UndoOperation[],
   undoneIds: Set<string>,
-  targetPaths: Set<string>
+  targetPaths: Set<string>,
+  mode: 'checkout' | 'restore-prev' = 'checkout'
 ): UndoOperation[] {
   if (targetPaths.size === 0) {
     return [...prevDiskStack]
   }
-  const remainingIds = new Set(remainingStack.map((op) => op.id))
-  const remainingById = new Map<string, UndoOperation>()
-  for (const op of remainingStack) {
-    remainingById.set(op.id, op)
-  }
-
-  const snapByOpIdAndPath = new Map<string, Map<string, FileSnapshot>>()
-  const recordSnap = (opId: string, snap: FileSnapshot) => {
-    let map = snapByOpIdAndPath.get(opId)
-    if (!map) {
-      map = new Map<string, FileSnapshot>()
-      snapByOpIdAndPath.set(opId, map)
+  const allPaths = new Set<string>(targetPaths)
+  for (const op of prevDiskStack) {
+    for (const file of op.files) {
+      allPaths.add(file.absPath)
     }
-    map.set(snap.absPath, snap)
+  }
+  for (const op of remainingStack) {
+    for (const file of op.files) {
+      allPaths.add(file.absPath)
+    }
   }
 
-  for (const absPath of targetPaths) {
-    const prevOps = operationsTouchingPath(prevDiskStack, absPath)
-    const remOps = operationsTouchingPath(remainingStack, absPath)
-    const firstUndoneIdx = prevOps.findIndex((op) => undoneIds.has(op.id))
+  const seqByPath = new Map<string, PathOpEntry[]>()
+  for (const absPath of allPaths) {
+    const prevOps = pathEntries(prevDiskStack, absPath)
+    if (!targetPaths.has(absPath)) {
+      if (prevOps.length > 0) {
+        seqByPath.set(absPath, prevOps)
+      }
+      continue
+    }
 
-    let pathResult: UndoOperation[]
+    const prevStackOps = pathEntries(prevStack, absPath)
+    const remOps = pathEntries(remainingStack, absPath)
+    const firstUndoneIdx = prevOps.findIndex((e) => undoneIds.has(e.op.id))
+    const firstUndoneInStack = prevStackOps.find((e) => undoneIds.has(e.op.id))
+
+    let pathResult: PathOpEntry[]
     if (firstUndoneIdx < 0) {
-      pathResult = remOps.map((op) => sliceOpToPath(op, absPath))
-    } else {
+      pathResult = remOps
+    } else if (remOps.length === 0) {
       const prefix = prevOps.slice(0, firstUndoneIdx)
-      const firstUndoneFile = prevOps[firstUndoneIdx]!.files.find((f) => f.absPath === absPath)!
       const prefixCompatible =
-        prefix.length === 0 ||
-        afterMatchesPrevious(
-          prefix[prefix.length - 1]!.files.find((f) => f.absPath === absPath)!,
-          firstUndoneFile
-        )
+        prefix.length > 0 &&
+        Boolean(firstUndoneInStack) &&
+        afterMatchesPrevious(prefix[prefix.length - 1]!.file, firstUndoneInStack!.file)
+      pathResult = prefixCompatible ? prefix : []
+    } else {
+      const prevOpIds = new Set(prevOps.map((e) => e.op.id))
+      const remIds = new Set(remOps.map((e) => e.op.id))
+      const remById = new Map(remOps.map((e) => [e.op.id, e]))
       const hasForeignAfter = prevOps
         .slice(firstUndoneIdx + 1)
-        .some((op) => !undoneIds.has(op.id) && !remainingIds.has(op.id))
+        .some((e) => !undoneIds.has(e.op.id) && !remIds.has(e.op.id))
+      const hasMissingRemOp = remOps.some((e) => !prevOpIds.has(e.op.id))
 
-      if (!hasForeignAfter && (remOps.length > 0 || prefixCompatible)) {
-        const slicedPrev = prevOps.map((op) => sliceOpToPath(op, absPath))
-        pathResult = removeOperationsAndSplice(slicedPrev, undoneIds)
-      } else if (remOps.length === 0) {
-        pathResult = prefixCompatible ? prefix.map((op) => sliceOpToPath(op, absPath)) : []
-      } else {
-        const remOpIds = new Set(remOps.map((op) => op.id))
-        const keptPrefix = prefix
-          .filter((op) => !remOpIds.has(op.id))
-          .map((op) => sliceOpToPath(op, absPath))
-        pathResult = [...keptPrefix, ...remOps.map((op) => sliceOpToPath(op, absPath))]
-      }
-    }
-
-    for (const op of pathResult) {
-      const file = op.files.find((f) => f.absPath === absPath)
-      if (file) {
-        recordSnap(op.id, file)
-      }
-    }
-  }
-
-  const strippedBase = mergeDiskStackForPaths(prevDiskStack, [], targetPaths)
-  const mergedTargetOps: UndoOperation[] = []
-  const emittedPairs = new Set<string>()
-  const emitFromList = (list: UndoOperation[]) => {
-    for (const op of list) {
-      const byPath = snapByOpIdAndPath.get(op.id)
-      if (!byPath) {
-        continue
-      }
-      const files: FileSnapshot[] = []
-      for (const [absPath, snap] of byPath.entries()) {
-        const key = `${op.id}\0${absPath}`
-        if (emittedPairs.has(key)) {
-          continue
+      let usedSpliced: PathOpEntry[] | undefined
+      if (!hasForeignAfter && !hasMissingRemOp) {
+        const slicedPrev = prevOps.map((e) => sliceOpToPath(e.op, absPath))
+        const spliced = removeOperationsAndSplice(slicedPrev, undoneIds)
+        const splicedTailMatches =
+          spliced.length > 0 &&
+          (mode === 'checkout'
+            ? spliced[spliced.length - 1]!.id === remOps[remOps.length - 1]!.op.id
+            : spliced[spliced.length - 1]!.id === remOps[remOps.length - 1]!.op.id ||
+              (Boolean(firstUndoneInStack) &&
+                afterMatchesPrevious(spliced[spliced.length - 1]!.files[0]!, firstUndoneInStack!.file)))
+        const splicedRemIds = spliced.filter((op) => remIds.has(op.id)).map((op) => op.id)
+        const expectedRemIds = remOps.map((e) => e.op.id)
+        const remOrderMatches =
+          splicedRemIds.length === expectedRemIds.length &&
+          splicedRemIds.every((id, idx) => id === expectedRemIds[idx])
+        const remSnapshotsMatch = spliced.every((op) => {
+          const remEntry = remById.get(op.id)
+          return !remEntry || fileSnapshotsEqual(op.files[0]!, remEntry.file)
+        })
+        if (splicedTailMatches && remOrderMatches && remSnapshotsMatch) {
+          usedSpliced = spliced.map((op) => remById.get(op.id) ?? { op, file: op.files[0]! })
         }
-        emittedPairs.add(key)
-        files.push(snap)
       }
-      if (files.length > 0) {
-        const metaOp = remainingById.get(op.id) ?? op
-        mergedTargetOps.push({ ...metaOp, files })
+
+      if (usedSpliced) {
+        pathResult = usedSpliced
+      } else {
+        const prefix = prevOps.slice(0, firstUndoneIdx)
+        const firstRemInPrefix = prefix.findIndex((e) => remIds.has(e.op.id))
+        const prefixBeforeRem = firstRemInPrefix >= 0 ? prefix.slice(0, firstRemInPrefix) : prefix
+        const keptPrefix =
+          prefixBeforeRem.length > 0 &&
+          afterMatchesPrevious(prefixBeforeRem[prefixBeforeRem.length - 1]!.file, remOps[0]!.file)
+            ? prefixBeforeRem
+            : []
+        pathResult = [...keptPrefix, ...remOps]
       }
     }
+
+    if (pathResult.length > 0) {
+      seqByPath.set(absPath, pathResult)
+    }
   }
-  emitFromList(prevDiskStack)
-  emitFromList(remainingStack)
-  return [...strippedBase, ...mergedTargetOps]
+
+  return assembleOperationsFromPathSequences(seqByPath, [prevDiskStack, remainingStack])
 }
 
 /**
