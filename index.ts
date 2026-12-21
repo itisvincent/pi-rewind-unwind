@@ -6,15 +6,18 @@ import { normalizeTimestampMs } from '@firstpick/pi-utils'
 import {
   applyTreeFileCheckoutDetailed,
   computeStackFromHistory,
+  desiredFileState,
+  expectedCurrentDiskState,
+  fileSnapshotMatchesPlanned,
   findOutsideDeletions,
   findUntrackedDiskEdits,
   getBranchEntryIds,
   isAdoptedDiskEdit,
   loadState,
+  mergeDiskStackForPaths,
   plannedTreeFileChanges,
   pruneStaleAdoptions,
   pruneStalePins,
-  pruneStaleRewindDeleted,
   readFileSnapshot,
   rebuildStackFromHistory,
   resolveToolPath,
@@ -146,7 +149,6 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
       rebuildStackFromHistory(state, sessionManager)
     }
     pruneStalePins(state)
-    pruneStaleRewindDeleted(state)
     pruneStaleAdoptions(state)
   }
 
@@ -191,11 +193,9 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
     const previousDiskStack = [...(state.diskStack ?? state.stack)]
     const nextStack = computeStackFromHistory(state, ctx.sessionManager)
     let localPins = (state.pins ?? []).filter(
-      (absPath) => readFileSnapshot(absPath).kind === 'missing'
+      (absPath) => readFileSnapshot(absPath).kind !== 'ok'
     )
-    let localRewindDeleted = (state.rewindDeleted ?? []).filter(
-      (absPath) => readFileSnapshot(absPath).kind === 'missing'
-    )
+    let localRewindDeleted = [...(state.rewindDeleted ?? [])]
     const localAdopted: Record<string, AdoptedFileState> = {}
     if (state.adopted) {
       for (const [absPath, entry] of Object.entries(state.adopted)) {
@@ -213,6 +213,26 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
       state.diskStack ??= previousDiskStack
     }
 
+    const abortIfStale = (): boolean => {
+      if (!isStale()) {
+        return false
+      }
+      if (pending.size > 0 && activeSessionId === sessionId) {
+        commitConversationOnly()
+        ctx.ui.notify(
+          'Skipped file restore on /tree because a file change started while waiting for confirmation',
+          'warning'
+        )
+        saveState(activeSessionId, state, branchIds)
+      } else {
+        ctx.ui.notify(
+          'Skipped /tree file restore because the session or tree target changed while waiting for confirmation',
+          'warning'
+        )
+      }
+      return true
+    }
+
     if (pending.size > 0) {
       commitConversationOnly()
       ctx.ui.notify(
@@ -226,8 +246,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
     }
 
     const deletionPaths = findOutsideDeletions(previousDiskStack, nextStack, localPins, {
-      rewindDeleted: localRewindDeleted,
-      baselines: state.baselines
+      rewindDeleted: localRewindDeleted
     })
     let allowOutsideDeletions = false
     if (deletionPaths.length > 0) {
@@ -239,20 +258,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
         'Files deleted outside pi',
         `These captured files were deleted outside pi (shell/editor). Recreate them for this jump?\n${preview.join('\n')}${extra}\n\nAnswer No to leave them deleted; pi will not ask again until they change.`
       )
-      if (isStale()) {
-        ctx.ui.notify(
-          'Skipped /tree file restore because the session or tree target changed while waiting for confirmation',
-          'warning'
-        )
-        return
-      }
-      if (pending.size > 0) {
-        commitConversationOnly()
-        ctx.ui.notify(
-          'Skipped file restore on /tree because a file change started while waiting for confirmation',
-          'warning'
-        )
-        saveState(activeSessionId, state, branchIds)
+      if (abortIfStale()) {
         return
       }
       if (recreate) {
@@ -271,7 +277,6 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
 
     const dirty = findUntrackedDiskEdits(previousDiskStack, nextStack, localPins, {
       rewindDeleted: localRewindDeleted,
-      baselines: state.baselines,
       adopted: localAdopted,
       diskMeta: state.diskMeta
     })
@@ -285,20 +290,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
         'Untracked file edits',
         `These files changed outside captured write/edit snapshots. Overwrite them for /tree?\n${preview.join('\n')}${extra}`
       )
-      if (isStale()) {
-        ctx.ui.notify(
-          'Skipped /tree file restore because the session or tree target changed while waiting for confirmation',
-          'warning'
-        )
-        return
-      }
-      if (pending.size > 0) {
-        commitConversationOnly()
-        ctx.ui.notify(
-          'Skipped file restore on /tree because a file change started while waiting for confirmation',
-          'warning'
-        )
-        saveState(activeSessionId, state, branchIds)
+      if (abortIfStale()) {
         return
       }
       skipUntracked = !overwrite
@@ -316,7 +308,6 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
       pins: localPins,
       allowOutsideDeletions,
       rewindDeleted: localRewindDeleted,
-      baselines: state.baselines,
       adopted: localAdopted,
       diskMeta: state.diskMeta
     })
@@ -333,20 +324,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
         'Restore files?',
         `Restore captured files to this /tree node, or keep the current files and only move the conversation?\n${preview.join('\n')}${extra}`
       )
-      if (isStale()) {
-        ctx.ui.notify(
-          'Skipped /tree file restore because the session or tree target changed while waiting for confirmation',
-          'warning'
-        )
-        return
-      }
-      if (pending.size > 0) {
-        commitConversationOnly()
-        ctx.ui.notify(
-          'Skipped file restore on /tree because a file change started while waiting for confirmation',
-          'warning'
-        )
-        saveState(activeSessionId, state, branchIds)
+      if (abortIfStale()) {
         return
       }
       if (!restoreFiles) {
@@ -369,7 +347,6 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
         pins: localPins,
         allowOutsideDeletions,
         rewindDeleted: localRewindDeleted,
-        baselines: state.baselines,
         adopted: localAdopted,
         diskMeta: state.diskMeta
       })
@@ -391,12 +368,39 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
 
       state.stack = nextStack
       const unalignedPaths = new Set<string>()
-      const candidateUnaligned = [
-        ...(!skipUntracked ? dirty : []),
+      if (!skipUntracked) {
+        for (const absPath of dirty) {
+          if (
+            Object.prototype.hasOwnProperty.call(detail.writtenStats, absPath) ||
+            detail.deletedPaths.includes(absPath)
+          ) {
+            continue
+          }
+          // Stat-only same-byte dirty file where user explicitly consented to overwrite:
+          // refresh diskMeta so subsequent /tree and /undo do not loop endlessly.
+          const snap = readFileSnapshot(absPath)
+          const exp = expectedCurrentDiskState(previousDiskStack, nextStack, absPath, {
+            rewindDeleted: localRewindDeleted
+          })
+          const des = desiredFileState(previousDiskStack, nextStack, absPath)
+          if (
+            snap.kind === 'ok' &&
+            snap.stat &&
+            exp &&
+            fileSnapshotMatchesPlanned(snap, exp) &&
+            des &&
+            fileSnapshotMatchesPlanned(snap, des)
+          ) {
+            state.diskMeta[absPath] = snap.stat
+          } else {
+            unalignedPaths.add(absPath)
+          }
+        }
+      }
+      for (const absPath of [
         ...(!allowOutsideDeletions ? deletionPaths : []),
         ...localPins
-      ]
-      for (const absPath of candidateUnaligned) {
+      ]) {
         if (
           !Object.prototype.hasOwnProperty.call(detail.writtenStats, absPath) &&
           !detail.deletedPaths.includes(absPath)
@@ -404,15 +408,29 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
           unalignedPaths.add(absPath)
         }
       }
-      if (unalignedPaths.size > 0) {
-        const nextIds = new Set(nextStack.map((op) => op.id))
-        const retained = previousDiskStack.filter(
-          (op) => !nextIds.has(op.id) && op.files.some((f) => unalignedPaths.has(f.absPath))
-        )
-        state.diskStack = [...retained, ...nextStack]
-      } else {
-        state.diskStack = [...nextStack]
+      // Preserve earlier un-reverted ops when a no-op jump leaves an earlier branch's op masked
+      // underneath a non-empty nextStack (e.g., declined jump -> new capture -> same-branch jump).
+      const nextOpIds = new Set(nextStack.map((op) => op.id))
+      const nextPaths = new Set(nextStack.flatMap((op) => op.files.map((f) => f.absPath)))
+      for (const op of previousDiskStack) {
+        if (nextOpIds.has(op.id)) {
+          continue
+        }
+        for (const file of op.files) {
+          const absPath = file.absPath
+          if (
+            nextPaths.has(absPath) &&
+            !Object.prototype.hasOwnProperty.call(detail.writtenStats, absPath) &&
+            !detail.deletedPaths.includes(absPath)
+          ) {
+            unalignedPaths.add(absPath)
+          }
+        }
       }
+      state.diskStack =
+        unalignedPaths.size > 0
+          ? mergeDiskStackForPaths(nextStack, previousDiskStack, unalignedPaths)
+          : [...nextStack]
 
       if (detail.restored.length > 0) {
         const suffix = detail.restored.length > 12 ? `\n...and ${detail.restored.length - 12} more` : ''
@@ -430,9 +448,30 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
         })
       }
     } catch (err) {
-      if (err instanceof TreeCheckoutError && err.rolledBack) {
-        state.stack = previousDiskStack
-        state.diskStack = previousDiskStack
+      if (err instanceof TreeCheckoutError) {
+        state.diskMeta ??= {}
+        for (const [absPath, stat] of Object.entries(err.rolledBackStats)) {
+          state.diskMeta[absPath] = stat
+        }
+        for (const absPath of err.rolledBackDeleted) {
+          delete state.diskMeta[absPath]
+        }
+        if (err.rolledBack) {
+          state.stack = previousDiskStack
+          state.diskStack = previousDiskStack
+        } else {
+          for (const [absPath, stat] of Object.entries(err.unrolledWrittenStats)) {
+            state.diskMeta[absPath] = stat
+          }
+          for (const absPath of err.unrolledDeletedPaths) {
+            delete state.diskMeta[absPath]
+          }
+          const unrolledPaths = new Set([
+            ...Object.keys(err.unrolledWrittenStats),
+            ...err.unrolledDeletedPaths
+          ])
+          state.diskStack = mergeDiskStackForPaths(previousDiskStack, nextStack, unrolledPaths)
+        }
       } else {
         state.diskStack = previousDiskStack
       }
@@ -481,7 +520,8 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
           absPath,
           previousExists: snap.kind === 'ok',
           previousContent: snap.kind === 'ok' ? snap.content : undefined,
-          previousEncoding: snap.kind === 'ok' ? snap.encoding : undefined
+          previousEncoding: snap.kind === 'ok' ? snap.encoding : undefined,
+          ...(snap.kind === 'ok' && snap.stat ? { previousStat: snap.stat } : {})
         }
       ]
     })
@@ -637,7 +677,6 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
       ensureLegacyHistory(state)
       rebuildStackFromHistory(state, ctx.sessionManager)
       pruneStalePins(state)
-      pruneStaleRewindDeleted(state)
       pruneStaleAdoptions(state)
     }
   }
@@ -727,18 +766,17 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
     try {
       const result = undoRecentOperations(state, ctx.cwd, count, undoLeafId, {
         ...options,
+        activeBranchEntryIds: branchIds,
         onProgress: (undoneIds, restored) => {
           recordedIds = undoneIds
           recordedFiles = restored
           options?.onProgress?.(undoneIds, restored)
         }
       })
-      if (result.steps > 0) {
-        sessionGeneration += 1
-      }
       return result
     } finally {
       if (recordedIds.length > 0) {
+        sessionGeneration += 1
         appendUndoEntry(ctx.sessionManager, recordedIds, recordedFiles)
       }
       if (activeSessionId) {
@@ -787,7 +825,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
 
     const filtered = state.stack.filter((op) => {
       if (op.sessionEntryId && entryIndex.has(op.sessionEntryId)) {
-        return entryIndex.get(op.sessionEntryId)! > lastUserIdx
+        return entryIndex.get(op.sessionEntryId)! >= lastUserIdx
       }
       if (lastUserTs !== null) {
         return normalizeTimestampMs(op.timestamp) >= lastUserTs
@@ -826,18 +864,17 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
     try {
       const result = undoSelectedOperations(state, ctx.cwd, selectedIds, undoLeafId, {
         ...options,
+        activeBranchEntryIds: branchIds,
         onProgress: (undoneIds, restored) => {
           recordedIds = undoneIds
           recordedFiles = restored
           options?.onProgress?.(undoneIds, restored)
         }
       })
-      if (result.steps > 0) {
-        sessionGeneration += 1
-      }
       return result
     } finally {
       if (recordedIds.length > 0) {
+        sessionGeneration += 1
         appendUndoEntry(ctx.sessionManager, recordedIds, recordedFiles)
       }
       if (activeSessionId) {

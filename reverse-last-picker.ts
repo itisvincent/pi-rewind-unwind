@@ -81,8 +81,16 @@ export async function selectOperationsFromUI(
       }
       settled = true
       try {
-        unsubscribe?.()
-        setWidget(widgetKey, undefined)
+        try {
+          unsubscribe?.()
+        } catch {
+          // Ignore unsubscribe errors so widget teardown still runs.
+        }
+        try {
+          setWidget(widgetKey, undefined)
+        } catch {
+          // Ignore widget cleanup errors so pickerActive resets.
+        }
       } finally {
         pickerActive = false
         resolve(value)
@@ -92,44 +100,49 @@ export async function selectOperationsFromUI(
     try {
       render()
       unsubscribe = onTerminalInput((data) => {
-        if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+c')) {
+        try {
+          if (matchesKey(data, 'escape') || matchesKey(data, 'ctrl+c')) {
+            finish({ status: 'cancelled' })
+            return { consume: true }
+          }
+          if (matchesKey(data, 'enter') || matchesKey(data, 'return')) {
+            const ids = new Set<string>()
+            for (let index = 0; index < operations.length; index++) {
+              if (selected[index]) {
+                ids.add(operations[index]!.id)
+              }
+            }
+            finish({ status: 'selected', ids })
+            return { consume: true }
+          }
+          if (data === ' ') {
+            selected[cursor] = !selected[cursor]
+            render()
+            return { consume: true }
+          }
+          if (data === 'a' || data === 'A') {
+            const allSelected = selected.every(Boolean)
+            for (let index = 0; index < selected.length; index++) {
+              selected[index] = !allSelected
+            }
+            render()
+            return { consume: true }
+          }
+          if (matchesKey(data, 'up') || data === 'k') {
+            cursor = cursor > 0 ? cursor - 1 : operations.length - 1
+            render()
+            return { consume: true }
+          }
+          if (matchesKey(data, 'down') || data === 'j') {
+            cursor = cursor < operations.length - 1 ? cursor + 1 : 0
+            render()
+            return { consume: true }
+          }
+          return undefined
+        } catch {
           finish({ status: 'cancelled' })
           return { consume: true }
         }
-        if (matchesKey(data, 'enter') || matchesKey(data, 'return')) {
-          const ids = new Set<string>()
-          for (let index = 0; index < operations.length; index++) {
-            if (selected[index]) {
-              ids.add(operations[index]!.id)
-            }
-          }
-          finish({ status: 'selected', ids })
-          return { consume: true }
-        }
-        if (data === ' ') {
-          selected[cursor] = !selected[cursor]
-          render()
-          return { consume: true }
-        }
-        if (data === 'a' || data === 'A') {
-          const allSelected = selected.every(Boolean)
-          for (let index = 0; index < selected.length; index++) {
-            selected[index] = !allSelected
-          }
-          render()
-          return { consume: true }
-        }
-        if (matchesKey(data, 'up') || data === 'k') {
-          cursor = cursor > 0 ? cursor - 1 : operations.length - 1
-          render()
-          return { consume: true }
-        }
-        if (matchesKey(data, 'down') || data === 'j') {
-          cursor = cursor < operations.length - 1 ? cursor + 1 : 0
-          render()
-          return { consume: true }
-        }
-        return undefined
       })
     } catch {
       finish({ status: 'cancelled' })

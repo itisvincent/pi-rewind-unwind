@@ -251,9 +251,9 @@ export function registerReverseLastCommands(
         return
       }
 
+      const conflicts = previewUndoRecentConflicts(ctx, count)
       const startSessionId = ctx.sessionManager.getSessionId()
       const startGen = getGeneration()
-      const conflicts = previewUndoRecentConflicts(ctx, count)
       let options: UndoOperationOptions | undefined
       if (hasUndoConflicts(conflicts)) {
         if (!ctx.hasUI) {
