@@ -2,6 +2,7 @@ import * as fs from 'node:fs'
 import * as path from 'node:path'
 import {
   applyTreeFileCheckoutDetailed,
+  baselineFromSnapshot,
   desiredFileState,
   fileSnapshotMatchesPlanned,
   getBranchEntryIds,
@@ -19,6 +20,7 @@ import {
   statsMatch,
   TreeCheckoutError,
   truncateStackFoldingEvicted,
+  updateDiskStackAfterUndo,
   writeFileContent,
   type FileBaseline,
   type FileEncoding,
@@ -204,18 +206,13 @@ export function recordCapturedOperation(
     if (!matchesAfter || !cleanStat) {
       return baseFile
     }
-    if (firstPrev.previousExists) {
-      return {
-        ...baseFile,
-        previousExists: true,
-        previousContent: firstPrev.previousContent,
-        previousEncoding: firstPrev.previousEncoding
-      }
+    const inheritedTreeBaseline = firstPrev.treeBaseline
+      ? { ...firstPrev.treeBaseline }
+      : baselineFromSnapshot(firstPrev)
+    return {
+      ...baseFile,
+      treeBaseline: inheritedTreeBaseline
     }
-    const inherited: FileSnapshot = { ...baseFile, previousExists: false }
-    delete inherited.previousContent
-    delete inherited.previousEncoding
-    return inherited
   })
 
   const captured: UndoOperation = { ...operation, files: normalizedFiles, sessionEntryId }
@@ -412,6 +409,7 @@ export function restoreOperationFiles(
   op: UndoOperation,
   restored: string[],
   options?: {
+    untrackedPaths?: Set<string>
     onRollback?: (
       rolledBackStats: Record<string, FileStatFingerprint>,
       rolledBackDeleted: string[]
@@ -426,6 +424,7 @@ export function restoreOperationFiles(
     existed: boolean
     content?: string
     encoding?: FileEncoding
+    wasUntracked: boolean
   }> = []
 
   try {
@@ -435,6 +434,7 @@ export function restoreOperationFiles(
         content: file.previousContent,
         encoding: file.previousEncoding
       }
+      const wasUntracked = Boolean(options?.untrackedPaths?.has(file.absPath))
       const label = path.relative(cwd, file.absPath) || file.absPath
       const before: FileReadResult = (() => {
         try {
@@ -448,16 +448,20 @@ export function restoreOperationFiles(
         if (target.content === undefined) {
           throw new Error(`Missing previous snapshot content for ${file.absPath}`)
         }
+        if (before.kind === 'unreadable') {
+          throw before.error
+        }
         const stat = writeFileContent(file.absPath, target.content, target.encoding ?? 'utf8')
         if (before.kind === 'ok') {
           rollbackLog.push({
             absPath: file.absPath,
             existed: true,
             content: before.content,
-            encoding: before.encoding
+            encoding: before.encoding,
+            wasUntracked
           })
         } else if (before.kind === 'missing') {
-          rollbackLog.push({ absPath: file.absPath, existed: false })
+          rollbackLog.push({ absPath: file.absPath, existed: false, wasUntracked })
         }
         if (stat) {
           writtenStats[file.absPath] = stat
@@ -470,7 +474,8 @@ export function restoreOperationFiles(
             absPath: file.absPath,
             existed: true,
             content: before.content,
-            encoding: before.encoding
+            encoding: before.encoding,
+            wasUntracked
           })
           removeEmptyParentDirs(file.absPath, cwd)
           deletedPaths.push(file.absPath)
@@ -488,7 +493,9 @@ export function restoreOperationFiles(
       try {
         if (entry.existed && entry.content !== undefined) {
           const stat = writeFileContent(entry.absPath, entry.content, entry.encoding ?? 'utf8')
-          if (stat) {
+          if (entry.wasUntracked) {
+            rolledBackDeleted.push(entry.absPath)
+          } else if (stat) {
             rolledBackStats[entry.absPath] = stat
           }
         } else if (readFileSnapshot(entry.absPath).kind !== 'missing') {
@@ -528,10 +535,8 @@ export function undoSelectedOperations(
   const remaining = removeOperationsAndSplice(state.stack, selectedIds)
   const targetPathSet = new Set(selected.flatMap((op) => op.files.map((file) => file.absPath)))
 
-  const conflicts = filterUnallowedConflicts(
-    previewUndoConflicts(state, remaining, targetPathSet),
-    options
-  )
+  const preview = previewUndoConflicts(state, remaining, targetPathSet)
+  const conflicts = filterUnallowedConflicts(preview, options)
   if (hasUndoConflicts(conflicts)) {
     return { steps: 0, restored: [], blocked: conflicts }
   }
@@ -539,7 +544,7 @@ export function undoSelectedOperations(
   const prevDiskStack = state.diskStack ?? state.stack
   let detail: ReturnType<typeof applyTreeFileCheckoutDetailed>
   try {
-    detail = applyTreeFileCheckoutDetailed(prevDiskStack, remaining, cwd, {
+    detail = applyTreeFileCheckoutDetailed(state.stack, remaining, cwd, {
       onlyPaths: targetPathSet,
       skipUntracked: false,
       allowOutsideDeletions: true,
@@ -547,20 +552,36 @@ export function undoSelectedOperations(
       pins: [],
       rewindDeleted: state.rewindDeleted,
       adopted: undefined,
-      diskMeta: state.diskMeta
+      diskMeta: state.diskMeta,
+      untrackedPaths: new Set(preview.untracked),
+      useTreeBaseline: false
     })
   } catch (err) {
     if (err instanceof TreeCheckoutError) {
-      applyRollbackDiskMeta(state, err.rolledBackStats, err.rolledBackDeleted)
+      applyRollbackDiskMeta(state, err.rolledBackStats, [
+        ...err.rolledBackDeleted,
+        ...err.rolledBackDirtyPaths
+      ])
       if (!err.rolledBack) {
         applyPostRestoreMetadata(state, err.unrolledWrittenStats, err.unrolledDeletedPaths)
+        const unrolledPaths = new Set([
+          ...Object.keys(err.unrolledWrittenStats),
+          ...err.unrolledDeletedPaths
+        ])
+        const fullUpdated = updateDiskStackAfterUndo(
+          prevDiskStack,
+          remaining,
+          selectedIds,
+          targetPathSet
+        )
+        state.diskStack = mergeDiskStackForPaths(prevDiskStack, fullUpdated, unrolledPaths)
       }
     }
     throw err
   }
 
   state.stack = remaining
-  state.diskStack = mergeDiskStackForPaths(prevDiskStack, remaining, targetPathSet)
+  state.diskStack = updateDiskStackAfterUndo(prevDiskStack, remaining, selectedIds, targetPathSet)
   applyPostRestoreMetadata(state, detail.writtenStats, detail.deletedPaths)
   pruneStalePins(state)
   const undoneIds = selected.map((operation) => operation.id)
@@ -586,13 +607,12 @@ export function undoRecentOperations(
   const opsToUndo = state.stack.slice(state.stack.length - steps)
   const targetPaths = opsToUndo.flatMap((op) => op.files.map((file) => file.absPath))
 
-  const conflicts = filterUnallowedConflicts(
-    previewUndoConflicts(state, rawRemaining, targetPaths),
-    options
-  )
+  const preview = previewUndoConflicts(state, rawRemaining, targetPaths)
+  const conflicts = filterUnallowedConflicts(preview, options)
   if (hasUndoConflicts(conflicts)) {
     return { steps: 0, restored: [], blocked: conflicts }
   }
+  const untrackedSet = new Set(preview.untracked)
 
   const restored: string[] = []
   const undoneIds: string[] = []
@@ -605,13 +625,15 @@ export function undoRecentOperations(
       }
 
       const detail = restoreOperationFiles(cwd, operation, restored, {
+        untrackedPaths: untrackedSet,
         onRollback: (stats, deleted) => applyRollbackDiskMeta(state, stats, deleted)
       })
       state.stack.pop()
       const opPaths = new Set(operation.files.map((file) => file.absPath))
-      state.diskStack = mergeDiskStackForPaths(
+      state.diskStack = updateDiskStackAfterUndo(
         state.diskStack ?? [...state.stack, operation],
         state.stack,
+        new Set([operation.id]),
         opPaths
       )
       applyPostRestoreMetadata(state, detail.writtenStats, detail.deletedPaths)

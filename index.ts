@@ -20,6 +20,7 @@ import {
   pruneStalePins,
   readFileSnapshot,
   rebuildStackFromHistory,
+  removeOperationsAndSplice,
   resolveToolPath,
   saveState,
   TreeCheckoutError,
@@ -246,7 +247,8 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
     }
 
     const deletionPaths = findOutsideDeletions(previousDiskStack, nextStack, localPins, {
-      rewindDeleted: localRewindDeleted
+      rewindDeleted: localRewindDeleted,
+      useTreeBaseline: true
     })
     let allowOutsideDeletions = false
     if (deletionPaths.length > 0) {
@@ -278,7 +280,8 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
     const dirty = findUntrackedDiskEdits(previousDiskStack, nextStack, localPins, {
       rewindDeleted: localRewindDeleted,
       adopted: localAdopted,
-      diskMeta: state.diskMeta
+      diskMeta: state.diskMeta,
+      useTreeBaseline: true
     })
     let skipUntracked = true
     if (dirty.length > 0) {
@@ -309,7 +312,8 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
       allowOutsideDeletions,
       rewindDeleted: localRewindDeleted,
       adopted: localAdopted,
-      diskMeta: state.diskMeta
+      diskMeta: state.diskMeta,
+      useTreeBaseline: true
     })
     if (planned.length > 0) {
       const preview = planned.slice(0, 8).map((action) => {
@@ -348,7 +352,9 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
         allowOutsideDeletions,
         rewindDeleted: localRewindDeleted,
         adopted: localAdopted,
-        diskMeta: state.diskMeta
+        diskMeta: state.diskMeta,
+        untrackedPaths: new Set(dirty),
+        useTreeBaseline: true
       })
 
       state.diskMeta ??= {}
@@ -380,9 +386,12 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
           // refresh diskMeta so subsequent /tree and /undo do not loop endlessly.
           const snap = readFileSnapshot(absPath)
           const exp = expectedCurrentDiskState(previousDiskStack, nextStack, absPath, {
-            rewindDeleted: localRewindDeleted
+            rewindDeleted: localRewindDeleted,
+            useTreeBaseline: true
           })
-          const des = desiredFileState(previousDiskStack, nextStack, absPath)
+          const des = desiredFileState(previousDiskStack, nextStack, absPath, {
+            useTreeBaseline: true
+          })
           if (
             snap.kind === 'ok' &&
             snap.stat &&
@@ -408,23 +417,31 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
           unalignedPaths.add(absPath)
         }
       }
-      // Preserve earlier un-reverted ops when a no-op jump leaves an earlier branch's op masked
-      // underneath a non-empty nextStack (e.g., declined jump -> new capture -> same-branch jump).
+      // Preserve earlier un-reverted ops ONLY when previousDiskStack shares a later op on absPath
+      // with nextStack AND an earlier op not in nextOpIds precedes that shared op on absPath
+      // (e.g., declined jump -> new capture -> same-branch jump). Never retain disjoint branches
+      // or descendant ops that come after the shared ancestor op.
       const nextOpIds = new Set(nextStack.map((op) => op.id))
       const nextPaths = new Set(nextStack.flatMap((op) => op.files.map((f) => f.absPath)))
-      for (const op of previousDiskStack) {
-        if (nextOpIds.has(op.id)) {
+      for (const absPath of nextPaths) {
+        if (
+          Object.prototype.hasOwnProperty.call(detail.writtenStats, absPath) ||
+          detail.deletedPaths.includes(absPath)
+        ) {
           continue
         }
-        for (const file of op.files) {
-          const absPath = file.absPath
-          if (
-            nextPaths.has(absPath) &&
-            !Object.prototype.hasOwnProperty.call(detail.writtenStats, absPath) &&
-            !detail.deletedPaths.includes(absPath)
-          ) {
-            unalignedPaths.add(absPath)
+        const prevOpsOnPath = previousDiskStack.filter((op) =>
+          op.files.some((f) => f.absPath === absPath)
+        )
+        let lastSharedIdx = -1
+        for (let i = prevOpsOnPath.length - 1; i >= 0; i--) {
+          if (nextOpIds.has(prevOpsOnPath[i]!.id)) {
+            lastSharedIdx = i
+            break
           }
+        }
+        if (lastSharedIdx > 0 && prevOpsOnPath.slice(0, lastSharedIdx).some((op) => !nextOpIds.has(op.id))) {
+          unalignedPaths.add(absPath)
         }
       }
       state.diskStack =
@@ -453,18 +470,28 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
         for (const [absPath, stat] of Object.entries(err.rolledBackStats)) {
           state.diskMeta[absPath] = stat
         }
-        for (const absPath of err.rolledBackDeleted) {
+        for (const absPath of [...err.rolledBackDeleted, ...err.rolledBackDirtyPaths]) {
           delete state.diskMeta[absPath]
         }
         if (err.rolledBack) {
           state.stack = previousDiskStack
           state.diskStack = previousDiskStack
         } else {
+          state.pins ??= []
+          state.rewindDeleted ??= []
+          state.adopted ??= {}
           for (const [absPath, stat] of Object.entries(err.unrolledWrittenStats)) {
             state.diskMeta[absPath] = stat
+            state.pins = state.pins.filter((p) => p !== absPath)
+            state.rewindDeleted = state.rewindDeleted.filter((p) => p !== absPath)
+            delete state.adopted[absPath]
           }
           for (const absPath of err.unrolledDeletedPaths) {
             delete state.diskMeta[absPath]
+            delete state.adopted[absPath]
+            if (!state.rewindDeleted.includes(absPath)) {
+              state.rewindDeleted.push(absPath)
+            }
           }
           const unrolledPaths = new Set([
             ...Object.keys(err.unrolledWrittenStats),
@@ -562,10 +589,14 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
         previousExists: boolean
         previousContent?: string
         previousEncoding?: FileEncoding
+        previousStat?: typeof file.previousStat
+        treeBaseline?: typeof file.treeBaseline
       } = {
         previousExists: file.previousExists,
         previousContent: file.previousContent,
-        previousEncoding: file.previousEncoding
+        previousEncoding: file.previousEncoding,
+        previousStat: file.previousStat,
+        treeBaseline: file.treeBaseline
       }
       for (const [otherId, otherOp] of pending.entries()) {
         const otherMeta = pendingMeta.get(otherId)
@@ -578,7 +609,9 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
           earliestState = {
             previousExists: otherFile.previousExists,
             previousContent: otherFile.previousContent,
-            previousEncoding: otherFile.previousEncoding
+            previousEncoding: otherFile.previousEncoding,
+            previousStat: otherFile.previousStat,
+            treeBaseline: otherFile.treeBaseline
           }
         }
       }
@@ -595,7 +628,8 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
         ? {
             exists: Boolean(changed.afterExists),
             content: changed.afterContent,
-            encoding: changed.afterEncoding
+            encoding: changed.afterEncoding,
+            stat: changed.afterStat
           }
         : (() => {
             const snap = readFileSnapshot(file.absPath)
@@ -603,8 +637,8 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
               return undefined
             }
             return snap.kind === 'ok'
-              ? { exists: true, content: snap.content, encoding: snap.encoding }
-              : { exists: false, content: undefined, encoding: undefined }
+              ? { exists: true, content: snap.content, encoding: snap.encoding, stat: snap.stat }
+              : { exists: false, content: undefined, encoding: undefined, stat: undefined }
           })()
       if (!currentAfter) {
         continue
@@ -625,6 +659,12 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
           } else {
             delete otherFile.previousEncoding
           }
+          if (currentAfter.stat) {
+            otherFile.previousStat = currentAfter.stat
+          } else {
+            delete otherFile.previousStat
+          }
+          delete otherFile.treeBaseline
         }
       }
     }
@@ -735,7 +775,7 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
     if (selected.length === 0) {
       return { pinned: [], outsideDeleted: [], untracked: [] }
     }
-    const remaining = state.stack.filter((op) => !selectedIds.has(op.id))
+    const remaining = removeOperationsAndSplice(state.stack, selectedIds)
     const targetPaths = selected.flatMap((op) => op.files.map((file) => file.absPath))
     return previewUndoConflicts(state, remaining, targetPaths)
   }

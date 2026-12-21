@@ -35,6 +35,8 @@ export type FileSnapshot = {
   previousEncoding?: FileEncoding
   /** Transient pre-tool stat fingerprint (stripped before persisting). */
   previousStat?: FileStatFingerprint
+  /** Inherited root baseline from clean un-reverted cross-branch diskStack; used only by /tree. */
+  treeBaseline?: FileBaseline
   afterExists?: boolean
   afterContent?: string
   afterEncoding?: FileEncoding
@@ -107,6 +109,8 @@ export type TreeCheckoutOptions = {
   baselines?: Record<string, FileBaseline>
   adopted?: Record<string, AdoptedFileState>
   diskMeta?: Record<string, FileStatFingerprint>
+  useTreeBaseline?: boolean
+  untrackedPaths?: Set<string>
 }
 
 export class TreeCheckoutError extends Error {
@@ -116,6 +120,7 @@ export class TreeCheckoutError extends Error {
   readonly failedPath: string
   readonly rolledBackStats: Record<string, FileStatFingerprint>
   readonly rolledBackDeleted: string[]
+  readonly rolledBackDirtyPaths: string[]
   readonly unrolledWrittenStats: Record<string, FileStatFingerprint>
   readonly unrolledDeletedPaths: string[]
 
@@ -128,6 +133,7 @@ export class TreeCheckoutError extends Error {
       failedPath: string
       rolledBackStats?: Record<string, FileStatFingerprint>
       rolledBackDeleted?: string[]
+      rolledBackDirtyPaths?: string[]
       unrolledWrittenStats?: Record<string, FileStatFingerprint>
       unrolledDeletedPaths?: string[]
     }
@@ -140,6 +146,7 @@ export class TreeCheckoutError extends Error {
     this.failedPath = details.failedPath
     this.rolledBackStats = details.rolledBackStats ?? {}
     this.rolledBackDeleted = details.rolledBackDeleted ?? []
+    this.rolledBackDirtyPaths = details.rolledBackDirtyPaths ?? []
     this.unrolledWrittenStats = details.unrolledWrittenStats ?? {}
     this.unrolledDeletedPaths = details.unrolledDeletedPaths ?? []
   }
@@ -243,27 +250,47 @@ function isValidEncoding(value: unknown): value is FileEncoding {
   return value === 'utf8' || value === 'base64'
 }
 
+function sanitizeFileBaseline(raw: unknown): FileBaseline | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return undefined
+  }
+  const obj = raw as Partial<FileBaseline>
+  if (typeof obj.exists !== 'boolean') {
+    return undefined
+  }
+  const entry: FileBaseline = { exists: obj.exists }
+  if (typeof obj.content === 'string') {
+    entry.content = obj.content
+  }
+  if (isValidEncoding(obj.encoding)) {
+    entry.encoding = obj.encoding
+  }
+  return entry
+}
+
+function sanitizeOperation(op: UndoOperation): UndoOperation {
+  const files = op.files.map((file) => {
+    const { previousStat: _dropStat, treeBaseline, ...rest } = file
+    void _dropStat
+    const cleanBase = sanitizeFileBaseline(treeBaseline)
+    if (cleanBase) {
+      return { ...rest, treeBaseline: cleanBase }
+    }
+    return rest
+  })
+  return { ...op, files }
+}
+
 function sanitizeBaselines(raw: unknown): Record<string, FileBaseline> | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return undefined
   }
   const out: Record<string, FileBaseline> = {}
   for (const [key, value] of Object.entries(raw)) {
-    if (!value || typeof value !== 'object' || Array.isArray(value)) {
-      continue
+    const entry = sanitizeFileBaseline(value)
+    if (entry) {
+      out[key] = entry
     }
-    const obj = value as Partial<FileBaseline>
-    if (typeof obj.exists !== 'boolean') {
-      continue
-    }
-    const entry: FileBaseline = { exists: obj.exists }
-    if (typeof obj.content === 'string') {
-      entry.content = obj.content
-    }
-    if (isValidEncoding(obj.encoding)) {
-      entry.encoding = obj.encoding
-    }
-    out[key] = entry
   }
   return out
 }
@@ -419,22 +446,36 @@ function parseStateStrict(
   }
 
   const obj = parsed as SessionUndoState
-  const stack = obj.stack.filter((item) => item && Array.isArray(item.files)).slice(-MAX_STACK)
+  const stack = truncateStackFoldingEvicted(
+    obj.stack
+      .filter((item) => item && Array.isArray(item.files))
+      .map((item) => sanitizeOperation(item)),
+    MAX_STACK
+  )
   const history = Array.isArray(obj.history)
     ? pruneHistory(
-        obj.history.filter(
-          (item) =>
-            item &&
-            ((item.type === 'capture' && item.operation && Array.isArray(item.operation.files)) ||
-              (item.type === 'undo' && Array.isArray(item.operationIds)))
-        )
+        obj.history
+          .filter(
+            (item) =>
+              item &&
+              ((item.type === 'capture' && item.operation && Array.isArray(item.operation.files)) ||
+                (item.type === 'undo' && Array.isArray(item.operationIds)))
+          )
+          .map((item) =>
+            item.type === 'capture' ? { ...item, operation: sanitizeOperation(item.operation) } : item
+          )
       )
     : []
   const pins = Array.isArray(obj.pins)
     ? obj.pins.filter((item): item is string => typeof item === 'string')
     : []
   const diskStack = Array.isArray(obj.diskStack)
-    ? obj.diskStack.filter((item) => item && Array.isArray(item.files)).slice(-MAX_STACK)
+    ? truncateStackFoldingEvicted(
+        obj.diskStack
+          .filter((item) => item && Array.isArray(item.files))
+          .map((item) => sanitizeOperation(item)),
+        MAX_STACK
+      )
     : undefined
   const baselines = sanitizeBaselines(obj.baselines)
   const rewindDeleted = Array.isArray(obj.rewindDeleted)
@@ -745,6 +786,8 @@ function preserveStateAsBackup(statePath: string, bakPath: string): void {
     }
   }
 
+  const srcBytes = fs.readFileSync(statePath)
+  const srcValid = parseStateStrict(srcBytes.toString('utf8')).ok
   const bakTmp = `${bakPath}.${process.pid}.${crypto.randomUUID()}.tmp`
   try {
     fs.copyFileSync(statePath, bakTmp)
@@ -765,10 +808,16 @@ function preserveStateAsBackup(statePath: string, bakPath: string): void {
     throw err
   }
 
-  // Only remove statePath once bakPath is durably verified valid on disk.
-  const verified = parseStateStrict(fs.readFileSync(bakPath, 'utf8'))
-  if (!verified.ok) {
-    throw new Error(`Backup verification failed for ${bakPath}: ${verified.reason}`)
+  // Only remove statePath once bakPath is durably verified on disk.
+  // If statePath was already corrupt, verify byte equality so saveState can replace it.
+  const bakBytes = fs.readFileSync(bakPath)
+  if (srcValid) {
+    const verified = parseStateStrict(bakBytes.toString('utf8'))
+    if (!verified.ok) {
+      throw new Error(`Backup verification failed for ${bakPath}: ${verified.reason}`)
+    }
+  } else if (!bakBytes.equals(srcBytes)) {
+    throw new Error(`Backup byte verification failed for ${bakPath}`)
   }
   fs.rmSync(statePath, { force: true })
 }
@@ -785,12 +834,12 @@ export function saveState(
   const tempPath = `${statePath}.${process.pid}.${crypto.randomUUID()}.tmp`
 
   const payloadObj: SessionUndoState = {
-    stack: state.stack.slice(-MAX_STACK),
+    stack: truncateStackFoldingEvicted(state.stack, MAX_STACK),
     history: pruneHistory(state.history, activeBranchEntryIds),
     pins: state.pins ?? []
   }
   if (state.diskStack !== undefined) {
-    payloadObj.diskStack = state.diskStack.slice(-MAX_STACK)
+    payloadObj.diskStack = truncateStackFoldingEvicted(state.diskStack, MAX_STACK)
   }
   if (state.rewindDeleted !== undefined) {
     payloadObj.rewindDeleted = state.rewindDeleted
@@ -927,6 +976,13 @@ function previousFileState(file: FileSnapshot): PlannedFileState {
   return { exists: true, content: file.previousContent, encoding: file.previousEncoding }
 }
 
+function fileBaselineState(file: FileSnapshot, useTreeBaseline?: boolean): PlannedFileState {
+  if (useTreeBaseline && file.treeBaseline) {
+    return baselineToPlannedState(file.treeBaseline)
+  }
+  return previousFileState(file)
+}
+
 function afterFileState(file: FileSnapshot): PlannedFileState {
   if (file.afterExists === undefined && file.afterContent === undefined) {
     return { unknown: true }
@@ -981,12 +1037,16 @@ export function removeOperationsAndSplice(
   removedIds: Set<string>
 ): UndoOperation[] {
   const pendingPrev = new Map<string, FileBaseline>()
+  const pendingTreeBase = new Map<string, FileBaseline>()
   const result: UndoOperation[] = []
   for (const operation of stack) {
     if (removedIds.has(operation.id)) {
       for (const file of operation.files) {
         if (!pendingPrev.has(file.absPath)) {
           pendingPrev.set(file.absPath, baselineFromSnapshot(file))
+        }
+        if (!pendingTreeBase.has(file.absPath) && file.treeBaseline) {
+          pendingTreeBase.set(file.absPath, { ...file.treeBaseline })
         }
       }
       continue
@@ -1002,6 +1062,11 @@ export function removeOperationsAndSplice(
       pendingPrev.delete(file.absPath)
       const next: FileSnapshot = { ...file }
       applyBaselineToSnapshot(next, inherited)
+      const inheritedTreeBase = pendingTreeBase.get(file.absPath)
+      if (inheritedTreeBase) {
+        next.treeBaseline = { ...inheritedTreeBase }
+        pendingTreeBase.delete(file.absPath)
+      }
       return next
     })
     result.push(modified ? { ...operation, files: clonedFiles } : operation)
@@ -1026,10 +1091,15 @@ export function truncateStackFoldingEvicted(
   const kept = stack.slice(splitIdx)
 
   const evictedFirstPrev = new Map<string, FileBaseline>()
+  const evictedFirstTreeBase = new Map<string, FileBaseline | null>()
   for (const op of evicted) {
     for (const file of op.files) {
       if (!evictedFirstPrev.has(file.absPath)) {
         evictedFirstPrev.set(file.absPath, baselineFromSnapshot(file))
+        evictedFirstTreeBase.set(
+          file.absPath,
+          file.treeBaseline ? { ...file.treeBaseline } : null
+        )
       }
     }
   }
@@ -1045,10 +1115,57 @@ export function truncateStackFoldingEvicted(
       evictedFirstPrev.delete(file.absPath)
       const next: FileSnapshot = { ...file }
       applyBaselineToSnapshot(next, folded)
+      const tb = evictedFirstTreeBase.get(file.absPath)
+      evictedFirstTreeBase.delete(file.absPath)
+      if (tb) {
+        next.treeBaseline = { ...tb }
+      } else {
+        delete next.treeBaseline
+      }
       return next
     })
     return modified ? { ...op, files } : op
   })
+}
+
+/**
+ * Surgically update `prevDiskStack` after undoing `undoneIds` on `targetPaths`:
+ * - For paths where `prevDiskStack` contains an undone op, remove & splice `undoneIds`
+ *   so earlier un-reverted ops (e.g., from a declined prior branch) remain intact.
+ * - For paths where `prevDiskStack` held a disjoint branch without any undone op,
+ *   replace entries with `remainingStack` via `mergeDiskStackForPaths`.
+ */
+export function updateDiskStackAfterUndo(
+  prevDiskStack: UndoOperation[],
+  remainingStack: UndoOperation[],
+  undoneIds: Set<string>,
+  targetPaths: Set<string>
+): UndoOperation[] {
+  const splicePaths = new Set<string>()
+  for (const op of prevDiskStack) {
+    if (!undoneIds.has(op.id)) {
+      continue
+    }
+    for (const file of op.files) {
+      if (targetPaths.has(file.absPath)) {
+        splicePaths.add(file.absPath)
+      }
+    }
+  }
+  const replacePaths = new Set<string>()
+  for (const absPath of targetPaths) {
+    if (!splicePaths.has(absPath)) {
+      replacePaths.add(absPath)
+    }
+  }
+  let next =
+    splicePaths.size > 0
+      ? removeOperationsAndSplice(prevDiskStack, undoneIds)
+      : [...prevDiskStack]
+  if (replacePaths.size > 0) {
+    next = mergeDiskStackForPaths(next, remainingStack, replacePaths)
+  }
+  return next
 }
 
 /**
@@ -1149,7 +1266,8 @@ function operationsTouchingPath(stack: UndoOperation[], absPath: string): UndoOp
 export function desiredFileState(
   previousStack: UndoOperation[],
   nextStack: UndoOperation[],
-  absPath: string
+  absPath: string,
+  options?: { useTreeBaseline?: boolean }
 ): PlannedFileState | undefined {
   const nextOps = operationsTouchingPath(nextStack, absPath)
   if (nextOps.length > 0) {
@@ -1164,7 +1282,7 @@ export function desiredFileState(
   const previousOps = operationsTouchingPath(previousStack, absPath)
   if (previousOps.length > 0) {
     const first = previousOps[0]?.files.find((item) => item.absPath === absPath)
-    return first ? previousFileState(first) : undefined
+    return first ? fileBaselineState(first, options?.useTreeBaseline) : undefined
   }
   return undefined
 }
@@ -1173,7 +1291,7 @@ export function expectedCurrentDiskState(
   previousStack: UndoOperation[],
   nextStack: UndoOperation[],
   absPath: string,
-  options?: { rewindDeleted?: string[] }
+  options?: { rewindDeleted?: string[]; useTreeBaseline?: boolean }
 ): PlannedFileState | undefined {
   if (operationsTouchingPath(previousStack, absPath).length > 0) {
     return desiredFileState([], previousStack, absPath)
@@ -1183,13 +1301,14 @@ export function expectedCurrentDiskState(
   }
   const nextOps = operationsTouchingPath(nextStack, absPath)
   const first = nextOps[0]?.files.find((item) => item.absPath === absPath)
-  return first ? previousFileState(first) : undefined
+  return first ? fileBaselineState(first, options?.useTreeBaseline) : undefined
 }
 
 export function planTreeFileCheckout(
   previousStack: UndoOperation[],
   nextStack: UndoOperation[],
-  onlyPaths?: Set<string>
+  onlyPaths?: Set<string>,
+  options?: { useTreeBaseline?: boolean }
 ): FileCheckoutAction[] {
   const paths = new Set<string>()
   for (const operation of [...previousStack, ...nextStack]) {
@@ -1202,7 +1321,9 @@ export function planTreeFileCheckout(
 
   const actions: FileCheckoutAction[] = []
   for (const absPath of paths) {
-    const desired = desiredFileState(previousStack, nextStack, absPath)
+    const desired = desiredFileState(previousStack, nextStack, absPath, {
+      useTreeBaseline: options?.useTreeBaseline
+    })
     if (!desired || 'unknown' in desired) {
       continue
     }
@@ -1285,6 +1406,7 @@ export function isUntrackedDiskEdit(
     baselines?: Record<string, FileBaseline>
     adopted?: Record<string, AdoptedFileState>
     diskMeta?: Record<string, FileStatFingerprint>
+    useTreeBaseline?: boolean
   }
 ): boolean {
   if (isAdoptedDiskEdit(options?.adopted, absPath)) {
@@ -1294,20 +1416,9 @@ export function isUntrackedDiskEdit(
   if (snap.kind === 'unreadable') {
     return true
   }
-  const prevTouches = operationsTouchingPath(previousStack, absPath).length > 0
-  if (
-    !prevTouches &&
-    snap.kind === 'ok' &&
-    snap.stat &&
-    options?.diskMeta?.[absPath] &&
-    !(options?.rewindDeleted ?? []).includes(absPath)
-  ) {
-    if (statsMatch(snap.stat, options.diskMeta[absPath]!)) {
-      return false
-    }
-  }
   const expected = expectedCurrentDiskState(previousStack, nextStack, absPath, {
-    rewindDeleted: options?.rewindDeleted
+    rewindDeleted: options?.rewindDeleted,
+    useTreeBaseline: options?.useTreeBaseline
   })
   if (!expected || 'unknown' in expected) {
     return false
@@ -1356,10 +1467,12 @@ export function findOutsideDeletions(
   previousStack: UndoOperation[],
   nextStack: UndoOperation[],
   pins?: string[],
-  options?: { rewindDeleted?: string[]; onlyPaths?: Set<string> }
+  options?: { rewindDeleted?: string[]; onlyPaths?: Set<string>; useTreeBaseline?: boolean }
 ): string[] {
   const deletions: string[] = []
-  for (const action of planTreeFileCheckout(previousStack, nextStack, options?.onlyPaths)) {
+  for (const action of planTreeFileCheckout(previousStack, nextStack, options?.onlyPaths, {
+    useTreeBaseline: options?.useTreeBaseline
+  })) {
     if (action.kind !== 'write') {
       continue
     }
@@ -1407,6 +1520,7 @@ export function findUntrackedDiskEdits(
     baselines?: Record<string, FileBaseline>
     adopted?: Record<string, AdoptedFileState>
     diskMeta?: Record<string, FileStatFingerprint>
+    useTreeBaseline?: boolean
   }
 ): string[] {
   const paths = new Set<string>()
@@ -1496,7 +1610,9 @@ export function plannedTreeFileChanges(
   const skipUntracked = options?.skipUntracked ?? true
   const allowOutsideDeletions = options?.allowOutsideDeletions ?? false
   const allowPinned = options?.allowPinned ?? false
-  return planTreeFileCheckout(previousStack, nextStack, options?.onlyPaths).filter((action) => {
+  return planTreeFileCheckout(previousStack, nextStack, options?.onlyPaths, {
+    useTreeBaseline: options?.useTreeBaseline
+  }).filter((action) => {
     if (!allowPinned && isPinnedDeleted(options?.pins, action.absPath)) {
       return false
     }
@@ -1519,7 +1635,8 @@ export function plannedTreeFileChanges(
       isUntrackedDiskEdit(action.absPath, previousStack, nextStack, {
         rewindDeleted: options?.rewindDeleted,
         adopted: options?.adopted,
-        diskMeta: options?.diskMeta
+        diskMeta: options?.diskMeta,
+        useTreeBaseline: options?.useTreeBaseline
       })
     ) {
       return false
@@ -1556,11 +1673,20 @@ export function applyTreeFileCheckoutDetailed(
     existed: boolean
     content?: string
     encoding?: FileEncoding
+    wasUntracked: boolean
   }> = []
   const appliedPaths: string[] = []
 
   for (const action of plannedTreeFileChanges(previousStack, nextStack, options)) {
     const label = path.relative(cwd, action.absPath) || action.absPath
+    const wasUntracked = options?.untrackedPaths
+      ? options.untrackedPaths.has(action.absPath)
+      : isUntrackedDiskEdit(action.absPath, previousStack, nextStack, {
+          rewindDeleted: options?.rewindDeleted,
+          adopted: options?.adopted,
+          diskMeta: options?.diskMeta,
+          useTreeBaseline: options?.useTreeBaseline
+        })
     let before: FileReadResult
     try {
       before = readFileSnapshot(action.absPath)
@@ -1570,6 +1696,9 @@ export function applyTreeFileCheckoutDetailed(
 
     try {
       if (action.kind === 'write') {
+        if (before.kind === 'unreadable') {
+          throw before.error
+        }
         if (
           before.kind === 'ok' &&
           before.content === action.content &&
@@ -1583,10 +1712,11 @@ export function applyTreeFileCheckoutDetailed(
             absPath: action.absPath,
             existed: true,
             content: before.content,
-            encoding: before.encoding
+            encoding: before.encoding,
+            wasUntracked
           })
         } else if (before.kind === 'missing') {
-          rollbackLog.push({ absPath: action.absPath, existed: false })
+          rollbackLog.push({ absPath: action.absPath, existed: false, wasUntracked })
         }
         if (stat) {
           writtenStats[action.absPath] = stat
@@ -1607,7 +1737,8 @@ export function applyTreeFileCheckoutDetailed(
         absPath: action.absPath,
         existed: true,
         content: before.content,
-        encoding: before.encoding
+        encoding: before.encoding,
+        wasUntracked
       })
       removeEmptyParentDirs(action.absPath, cwd)
       deletedPaths.push(action.absPath)
@@ -1617,6 +1748,7 @@ export function applyTreeFileCheckoutDetailed(
       let rolledBack = true
       const rolledBackStats: Record<string, FileStatFingerprint> = {}
       const rolledBackDeleted: string[] = []
+      const rolledBackDirtyPaths: string[] = []
       const unrolledWrittenStats: Record<string, FileStatFingerprint> = { ...writtenStats }
       const unrolledDeletedSet = new Set(deletedPaths)
 
@@ -1625,7 +1757,9 @@ export function applyTreeFileCheckoutDetailed(
         try {
           if (entry.existed && entry.content !== undefined) {
             const stat = writeFileContent(entry.absPath, entry.content, entry.encoding ?? 'utf8')
-            if (stat) {
+            if (entry.wasUntracked) {
+              rolledBackDirtyPaths.push(entry.absPath)
+            } else if (stat) {
               rolledBackStats[entry.absPath] = stat
             }
             delete unrolledWrittenStats[entry.absPath]
@@ -1650,6 +1784,7 @@ export function applyTreeFileCheckoutDetailed(
           failedPath: action.absPath,
           rolledBackStats,
           rolledBackDeleted,
+          rolledBackDirtyPaths,
           unrolledWrittenStats,
           unrolledDeletedPaths: [...unrolledDeletedSet]
         }
