@@ -2,8 +2,8 @@ declare module "@earendil-works/pi-coding-agent" {
   export type ExtensionSessionManager = {
     getSessionId(): string;
     getLeafId(): string | null;
-    getBranch?: () => Array<{ id?: string; type?: string; timestamp?: string | number; message?: { role?: string; timestamp?: number } }>;
-    getEntries(): Array<{ id?: string; type?: string; timestamp?: string | number; message?: { role?: string; timestamp?: number } }>;
+    getBranch?: () => Array<{ id?: string; parentId?: string | null; type?: string; customType?: string; timestamp?: string | number; message?: { role?: string; timestamp?: number } }>;
+    getEntries(): Array<{ id?: string; parentId?: string | null; type?: string; customType?: string; timestamp?: string | number; message?: { role?: string; timestamp?: number } }>;
   };
 
   export type ExtensionContext = {
