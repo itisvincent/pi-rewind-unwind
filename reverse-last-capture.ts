@@ -1,6 +1,7 @@
 import * as fs from 'node:fs'
 import * as path from 'node:path'
 import {
+  afterMatchesPrevious,
   applyTreeFileCheckoutDetailed,
   baselineFromSnapshot,
   desiredFileState,
@@ -178,11 +179,16 @@ export function recordCapturedOperation(
 
   const normalizedFiles: FileSnapshot[] = operation.files.map((file) => {
     const { previousStat, ...baseFile } = file
-    const stackTouches = state.stack.some((op) =>
+    const stackOps = state.stack.filter((op) =>
       op.files.some((item) => item.absPath === file.absPath)
     )
-    if (stackTouches) {
-      return baseFile
+    if (stackOps.length > 0) {
+      const lastStackFile = stackOps[stackOps.length - 1]!.files.find(
+        (item) => item.absPath === file.absPath
+      )!
+      if (afterMatchesPrevious(lastStackFile, file)) {
+        return baseFile
+      }
     }
     const prevDiskOps = state.diskStack!.filter((op) =>
       op.files.some((item) => item.absPath === file.absPath)

@@ -4,6 +4,7 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent'
 import { isToolCallEventType } from '@earendil-works/pi-coding-agent'
 import { normalizeTimestampMs } from '@firstpick/pi-utils'
 import {
+  afterMatchesPrevious,
   applyTreeFileCheckoutDetailed,
   assembleOperationsFromPathSequences,
   computeStackFromHistory,
@@ -506,50 +507,86 @@ export default function reverseLastExtension(pi: ExtensionAPI) {
               break
             }
           }
-          const isExcludedPrefixOp = (idx: number): boolean => {
-            const id = prevOpsOnPath[idx]!.op.id
-            if (branchEvictedIds.has(id)) {
-              return true
+          const excludedPrefixIds = new Set<string>()
+          if (lastSharedIdx > 0) {
+            const splicedIntoNext = new Set<string>()
+            for (let i = 0; i <= lastSharedIdx; i++) {
+              const id = prevOpsOnPath[i]!.op.id
+              if (nextById.has(id)) {
+                splicedIntoNext.add(id)
+              }
             }
-            const uIdx = branchUndoIdx.get(id)
-            if (uIdx === undefined) {
-              return false
-            }
-            for (let j = idx + 1; j <= lastSharedIdx; j++) {
-              const laterId = prevOpsOnPath[j]!.op.id
-              if (nextById.has(laterId)) {
-                const capIdx = branchCaptureIdx.get(laterId)
-                if (capIdx !== undefined && capIdx < uIdx) {
-                  return true
+            for (let i = lastSharedIdx - 1; i >= 0; i--) {
+              const id = prevOpsOnPath[i]!.op.id
+              if (nextById.has(id)) {
+                continue
+              }
+              if (branchEvictedIds.has(id)) {
+                excludedPrefixIds.add(id)
+                splicedIntoNext.add(id)
+                continue
+              }
+              const uIdx = branchUndoIdx.get(id)
+              if (uIdx === undefined) {
+                continue
+              }
+              for (let j = i + 1; j <= lastSharedIdx; j++) {
+                const laterId = prevOpsOnPath[j]!.op.id
+                if (splicedIntoNext.has(laterId)) {
+                  const capIdx = branchCaptureIdx.get(laterId)
+                  if (capIdx !== undefined && capIdx < uIdx) {
+                    excludedPrefixIds.add(id)
+                    splicedIntoNext.add(id)
+                    break
+                  }
                 }
               }
             }
-            return false
           }
           let hasMaskedPrefix = false
           if (lastSharedIdx > 0) {
             for (let i = 0; i < lastSharedIdx; i++) {
               const id = prevOpsOnPath[i]!.op.id
-              if (!nextById.has(id) && !isExcludedPrefixOp(i)) {
+              if (!nextById.has(id) && !excludedPrefixIds.has(id)) {
                 hasMaskedPrefix = true
                 break
               }
             }
           }
-          if (hasMaskedPrefix) {
+          const prevIdSet = new Set(prevOpsOnPath.map((e) => e.op.id))
+          const lastSharedId = lastSharedIdx >= 0 ? prevOpsOnPath[lastSharedIdx]!.op.id : undefined
+          const lastSharedInNext =
+            lastSharedId !== undefined ? nextOpsOnPath.findIndex((e) => e.op.id === lastSharedId) : -1
+          let hasUnchainedMissingNext = false
+          if (lastSharedIdx >= 0 && lastSharedInNext > 0) {
+            for (let k = 0; k < lastSharedInNext; k++) {
+              const cur = nextOpsOnPath[k]!
+              const nxt = nextOpsOnPath[k + 1]!
+              if (!prevIdSet.has(cur.op.id) && !afterMatchesPrevious(cur.file, nxt.file)) {
+                hasUnchainedMissingNext = true
+                break
+              }
+            }
+          }
+          if (hasMaskedPrefix || hasUnchainedMissingNext) {
+            const rawPrefixSlice = prevOpsOnPath.slice(0, lastSharedIdx + 1)
+            const prefixEntries: PathOpEntry[] =
+              excludedPrefixIds.size > 0
+                ? removeOperationsAndSplice(
+                    rawPrefixSlice.map((e) => ({ ...e.op, files: [e.file] })),
+                    excludedPrefixIds
+                  ).map((op) => ({ op, file: op.files[0]! }))
+                : rawPrefixSlice
             const pathSeq: PathOpEntry[] = []
             const emittedIds = new Set<string>()
-            for (let i = 0; i <= lastSharedIdx; i++) {
-              const entry = prevOpsOnPath[i]!
+            for (const entry of prefixEntries) {
               const id = entry.op.id
-              if (emittedIds.has(id) || (!nextById.has(id) && isExcludedPrefixOp(i))) {
+              if (emittedIds.has(id)) {
                 continue
               }
               emittedIds.add(id)
               pathSeq.push(nextById.get(id) ?? entry)
             }
-            const lastSharedId = prevOpsOnPath[lastSharedIdx]!.op.id
-            const lastSharedInNext = nextOpsOnPath.findIndex((e) => e.op.id === lastSharedId)
             const trailingNext =
               lastSharedInNext >= 0 ? nextOpsOnPath.slice(lastSharedInNext + 1) : []
             for (const entry of trailingNext) {

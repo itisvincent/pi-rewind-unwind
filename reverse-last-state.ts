@@ -1131,7 +1131,7 @@ export function truncateStackFoldingEvicted(
   })
 }
 
-function afterMatchesPrevious(afterFile: FileSnapshot, prevFile: FileSnapshot): boolean {
+export function afterMatchesPrevious(afterFile: FileSnapshot, prevFile: FileSnapshot): boolean {
   if (afterFile.afterExists === undefined && afterFile.afterContent === undefined) {
     return false
   }
@@ -1143,6 +1143,39 @@ function afterMatchesPrevious(afterFile: FileSnapshot, prevFile: FileSnapshot): 
     afterFile.afterContent === prevFile.previousContent &&
     (afterFile.afterEncoding ?? 'utf8') === (prevFile.previousEncoding ?? 'utf8')
   )
+}
+
+function baselineMatchesPrevious(base: FileBaseline, file: FileSnapshot): boolean {
+  if (!base.exists) {
+    return !file.previousExists
+  }
+  return (
+    file.previousExists &&
+    base.content === file.previousContent &&
+    (base.encoding ?? 'utf8') === (file.previousEncoding ?? 'utf8')
+  )
+}
+
+function synthesizeBaselineOp(entry: PathOpEntry): PathOpEntry | undefined {
+  const tb = entry.file.treeBaseline
+  if (!tb || baselineMatchesPrevious(tb, entry.file)) {
+    return undefined
+  }
+  const snap: FileSnapshot = {
+    absPath: entry.file.absPath,
+    previousExists: tb.exists,
+    previousContent: tb.exists ? tb.content : undefined,
+    ...(tb.exists && tb.encoding ? { previousEncoding: tb.encoding } : {}),
+    afterExists: entry.file.previousExists,
+    afterContent: entry.file.previousExists ? entry.file.previousContent : undefined,
+    ...(entry.file.previousExists && entry.file.previousEncoding
+      ? { afterEncoding: entry.file.previousEncoding }
+      : {})
+  }
+  return {
+    op: { ...entry.op, id: `${entry.op.id}:baseline`, files: [snap] },
+    file: snap
+  }
 }
 
 function sliceOpToPath(op: UndoOperation, absPath: string): UndoOperation {
@@ -1288,10 +1321,14 @@ export function assembleOperationsFromPathSequences(
 /**
  * Surgically update `prevDiskStack` after undoing `undoneIds` on `targetPaths`:
  * - Non-target paths preserve `prevDiskStack` entries verbatim.
- * - Only splice `undoneIds` out of `prevOps` when NO foreign op follows `firstUndoneIdx`,
- *   NO op in `remOps` is missing from `prevOps`, and the spliced sequence matches `remOps`.
- * - When `remOps` is empty, check prefix compatibility against the undone op in `prevStack`
- *   (the actual restored baseline), not stale `prevDiskStack`.
+ * - In `restore-prev` mode (`undoRecentOperations`, writes `firstUndoneInStack.previous*`),
+ *   pick the longest compatible prefix matching `firstUndoneInStack.previous*`, or `remOps`
+ *   only when `remOps`'s tail matches what was restored (never replacing disk with stale `remOps`).
+ * - In `checkout` mode (`undoSelectedOperations`, writes `desired(prevStack, remainingStack)`),
+ *   strip foreign ops strictly after `firstUndoneIdx` before splicing (preserving interleaved
+ *   ops before `firstUndoneIdx`), check `remOps` order/snapshots, and fall back to
+ *   `[...compatiblePrefixBefore(prefix, remOps[0]), ...remOps]`.
+ * - Handles `firstUndoneIdx < 0` in both modes without wiping compatible `prevDiskStack` ops.
  * - Reassemble across all paths with topological merge so multi-file order is never inverted.
  */
 export function updateDiskStackAfterUndo(
@@ -1331,64 +1368,86 @@ export function updateDiskStackAfterUndo(
     const remOps = pathEntries(remainingStack, absPath)
     const firstUndoneIdx = prevOps.findIndex((e) => undoneIds.has(e.op.id))
     const firstUndoneInStack = prevStackOps.find((e) => undoneIds.has(e.op.id))
+    const prefix = firstUndoneIdx >= 0 ? prevOps.slice(0, firstUndoneIdx) : prevOps
+    const remIds = new Set(remOps.map((e) => e.op.id))
+    const remById = new Map(remOps.map((e) => [e.op.id, e]))
 
-    let pathResult: PathOpEntry[]
-    if (firstUndoneIdx < 0) {
-      pathResult = remOps
-    } else if (remOps.length === 0) {
-      const prefix = prevOps.slice(0, firstUndoneIdx)
-      const prefixCompatible =
-        prefix.length > 0 &&
-        Boolean(firstUndoneInStack) &&
-        afterMatchesPrevious(prefix[prefix.length - 1]!.file, firstUndoneInStack!.file)
-      pathResult = prefixCompatible ? prefix : []
-    } else {
-      const prevOpIds = new Set(prevOps.map((e) => e.op.id))
-      const remIds = new Set(remOps.map((e) => e.op.id))
-      const remById = new Map(remOps.map((e) => [e.op.id, e]))
-      const hasForeignAfter = prevOps
-        .slice(firstUndoneIdx + 1)
-        .some((e) => !undoneIds.has(e.op.id) && !remIds.has(e.op.id))
-      const hasMissingRemOp = remOps.some((e) => !prevOpIds.has(e.op.id))
-
-      let usedSpliced: PathOpEntry[] | undefined
-      if (!hasForeignAfter && !hasMissingRemOp) {
-        const slicedPrev = prevOps.map((e) => sliceOpToPath(e.op, absPath))
-        const spliced = removeOperationsAndSplice(slicedPrev, undoneIds)
-        const splicedTailMatches =
-          spliced.length > 0 &&
-          (mode === 'checkout'
-            ? spliced[spliced.length - 1]!.id === remOps[remOps.length - 1]!.op.id
-            : spliced[spliced.length - 1]!.id === remOps[remOps.length - 1]!.op.id ||
-              (Boolean(firstUndoneInStack) &&
-                afterMatchesPrevious(spliced[spliced.length - 1]!.files[0]!, firstUndoneInStack!.file)))
-        const splicedRemIds = spliced.filter((op) => remIds.has(op.id)).map((op) => op.id)
-        const expectedRemIds = remOps.map((e) => e.op.id)
-        const remOrderMatches =
-          splicedRemIds.length === expectedRemIds.length &&
-          splicedRemIds.every((id, idx) => id === expectedRemIds[idx])
-        const remSnapshotsMatch = spliced.every((op) => {
-          const remEntry = remById.get(op.id)
-          return !remEntry || fileSnapshotsEqual(op.files[0]!, remEntry.file)
-        })
-        if (splicedTailMatches && remOrderMatches && remSnapshotsMatch) {
-          usedSpliced = spliced.map((op) => remById.get(op.id) ?? { op, file: op.files[0]! })
+    const longestCompatiblePrefix = (
+      prefixOps: PathOpEntry[],
+      targetFile: FileSnapshot
+    ): PathOpEntry[] => {
+      for (let i = prefixOps.length - 1; i >= 0; i--) {
+        if (afterMatchesPrevious(prefixOps[i]!.file, targetFile)) {
+          return prefixOps.slice(0, i + 1)
         }
       }
+      return []
+    }
 
-      if (usedSpliced) {
-        pathResult = usedSpliced
+    const compatiblePrefixBefore = (
+      prefixOps: PathOpEntry[],
+      targetFirstOp: PathOpEntry
+    ): PathOpEntry[] => {
+      const firstRemInPrefix = prefixOps.findIndex((e) => remIds.has(e.op.id))
+      const slice = firstRemInPrefix >= 0 ? prefixOps.slice(0, firstRemInPrefix) : prefixOps
+      return longestCompatiblePrefix(slice, targetFirstOp.file)
+    }
+
+    let pathResult: PathOpEntry[]
+    if (mode === 'restore-prev') {
+      const compatPrefix = firstUndoneInStack
+        ? longestCompatiblePrefix(prefix, firstUndoneInStack.file)
+        : []
+      if (compatPrefix.length > 0) {
+        pathResult = compatPrefix
+      } else if (
+        remOps.length > 0 &&
+        firstUndoneInStack &&
+        afterMatchesPrevious(remOps[remOps.length - 1]!.file, firstUndoneInStack.file)
+      ) {
+        pathResult = [...compatiblePrefixBefore(prefix, remOps[0]!), ...remOps]
       } else {
-        const prefix = prevOps.slice(0, firstUndoneIdx)
-        const firstRemInPrefix = prefix.findIndex((e) => remIds.has(e.op.id))
-        const prefixBeforeRem = firstRemInPrefix >= 0 ? prefix.slice(0, firstRemInPrefix) : prefix
-        const keptPrefix =
-          prefixBeforeRem.length > 0 &&
-          afterMatchesPrevious(prefixBeforeRem[prefixBeforeRem.length - 1]!.file, remOps[0]!.file)
-            ? prefixBeforeRem
-            : []
-        pathResult = [...keptPrefix, ...remOps]
+        const synth = firstUndoneInStack ? synthesizeBaselineOp(firstUndoneInStack) : undefined
+        pathResult = synth ? [synth] : []
       }
+    } else if (remOps.length === 0) {
+      const compatPrefix = firstUndoneInStack
+        ? longestCompatiblePrefix(prefix, firstUndoneInStack.file)
+        : []
+      if (compatPrefix.length > 0) {
+        pathResult = compatPrefix
+      } else {
+        const synth = firstUndoneInStack ? synthesizeBaselineOp(firstUndoneInStack) : undefined
+        pathResult = synth ? [synth] : []
+      }
+    } else {
+      let usedSpliced: PathOpEntry[] | undefined
+      if (firstUndoneIdx >= 0) {
+        const cleaned = prevOps.filter(
+          (e, idx) => idx < firstUndoneIdx || undoneIds.has(e.op.id) || remIds.has(e.op.id)
+        )
+        const cleanedIds = new Set(cleaned.map((e) => e.op.id))
+        const hasMissingRemOp = remOps.some((e) => !cleanedIds.has(e.op.id))
+        if (!hasMissingRemOp) {
+          const slicedCleaned = cleaned.map((e) => sliceOpToPath(e.op, absPath))
+          const spliced = removeOperationsAndSplice(slicedCleaned, undoneIds)
+          const splicedTailMatches =
+            spliced.length > 0 && spliced[spliced.length - 1]!.id === remOps[remOps.length - 1]!.op.id
+          const splicedRemIds = spliced.filter((op) => remIds.has(op.id)).map((op) => op.id)
+          const expectedRemIds = remOps.map((e) => e.op.id)
+          const remOrderMatches =
+            splicedRemIds.length === expectedRemIds.length &&
+            splicedRemIds.every((id, idx) => id === expectedRemIds[idx])
+          const remSnapshotsMatch = spliced.every((op) => {
+            const remEntry = remById.get(op.id)
+            return !remEntry || fileSnapshotsEqual(op.files[0]!, remEntry.file)
+          })
+          if (splicedTailMatches && remOrderMatches && remSnapshotsMatch) {
+            usedSpliced = spliced.map((op) => remById.get(op.id) ?? { op, file: op.files[0]! })
+          }
+        }
+      }
+      pathResult = usedSpliced ?? [...compatiblePrefixBefore(prefix, remOps[0]!), ...remOps]
     }
 
     if (pathResult.length > 0) {
